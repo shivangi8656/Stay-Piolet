@@ -1,0 +1,6 @@
+{
+  "name": "StayPilot — Hotel Operations Controller",
+  "description": "Autonomous API-driven hotel operations controller and hospitality control centre for Azzurro Hotels.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

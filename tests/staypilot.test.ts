@@ -1,0 +1,1056 @@
+/**
+ * Isolated automated regression test suite for StayPilot — Intelligent Hotel Operations Controller.
+ * Covers all 20 mandatory operational regression tests plus live-API connectivity diagnostics.
+ * Uses mock fixtures strictly inside this test file; production code connects solely to the real API.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { HotelApiClient } from '../src/server/hotelApiClient.ts';
+import { GeminiService } from '../src/server/geminiService.ts';
+import { StayPilotController } from '../src/server/controllerEngine.ts';
+import { HotelStateManager } from '../src/server/stateManager.ts';
+import { EventSyncEngine } from '../src/server/eventSyncEngine.ts';
+import {
+  validateAssignAction,
+  validateCleanAction,
+  validateRepairAction,
+  validateReplyAction,
+} from '../src/server/decisionValidator.ts';
+import { optimizeCollectiveAllocations } from '../src/server/roomOptimizer.ts';
+import { prioritizeCleaningJobs, prioritizeRepairJobs } from '../src/server/resourceScheduler.ts';
+import { classifyMessageDeterministic } from '../src/server/communicationProcessor.ts';
+import { analyzeNoticeDeterministic } from '../src/server/incidentController.ts';
+import { ALLOWED_TOPICS, HOTEL_CONSTANTS } from '../src/shared/types.ts';
+
+function makeJsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function allRoomCodes(): string[] {
+  const codes: string[] = [];
+  for (let f = 1; f <= HOTEL_CONSTANTS.TOTAL_FLOORS; f += 1) {
+    for (let u = 1; u <= HOTEL_CONSTANTS.ROOMS_PER_FLOOR; u += 1) {
+      codes.push(`${f}0${u}`);
+    }
+  }
+  return codes;
+}
+
+/**
+ * Returns a HotelStateManager where all 20 rooms have authoritative live `/rooms` state
+ * (clean, unoccupied, no cleaner inside), matching the official Azzurro schema.
+ */
+function makeLiveReadyState(hotelTime = '10:00'): HotelStateManager {
+  const state = new HotelStateManager();
+  state.applyRoomsResponse({
+    hotel_time: hotelTime,
+    rooms: allRoomCodes().map((room) => ({
+      room,
+      occupied_by: null,
+      clean: true,
+      cleaner_inside: false,
+    })),
+  });
+  return state;
+}
+
+test('TEST 1: Double booking cannot receive single room (and unknown room_type is blocked)', () => {
+  const state = makeLiveReadyState('12:00');
+  state.applyEvent({
+    id: 1,
+    type: 'guest.arrived',
+    hotel_time: '12:00',
+    data: { booking_id: 'B-DBL', guest_name: 'Guest D', room_type: 'double' },
+  });
+
+  const booking = state.bookings.get('B-DBL')!;
+  const singleRes = validateAssignAction({
+    booking,
+    room: state.rooms.get('301'),
+    rooms: Array.from(state.rooms.values()),
+    bookings: Array.from(state.bookings.values()),
+  });
+  assert.equal(singleRes.valid, false);
+  assert.match(singleRes.reason, /smaller|requires at least double/i);
+
+  const doubleRes = validateAssignAction({
+    booking,
+    room: state.rooms.get('303'),
+    rooms: Array.from(state.rooms.values()),
+    bookings: Array.from(state.bookings.values()),
+  });
+  assert.equal(doubleRes.valid, true);
+
+  // Missing room_type must NOT default to single and allow assigning a single room
+  state.applyEvent({
+    id: 2,
+    type: 'guest.arrived',
+    hotel_time: '12:05',
+    data: { booking_id: 'B-UNK' },
+  });
+  const unkBooking = state.bookings.get('B-UNK')!;
+  assert.equal(unkBooking.roomTypeKnown, false);
+  const unkRes = validateAssignAction({
+    booking: unkBooking,
+    room: state.rooms.get('102'),
+    rooms: Array.from(state.rooms.values()),
+    bookings: Array.from(state.bookings.values()),
+  });
+  assert.equal(unkRes.valid, false);
+  assert.match(unkRes.reason, /room.?type is unknown/i);
+});
+
+test('TEST 2: Family booking cannot receive double or single room', () => {
+  const state = makeLiveReadyState('12:30');
+  state.applyEvent({
+    id: 1,
+    type: 'guest.arrived',
+    hotel_time: '12:30',
+    data: { booking_id: 'B-FAM', guest_name: 'Family Guest', room_type: 'family' },
+  });
+  const booking = state.bookings.get('B-FAM')!;
+
+  const singleRes = validateAssignAction({
+    booking,
+    room: state.rooms.get('201'),
+    rooms: Array.from(state.rooms.values()),
+    bookings: Array.from(state.bookings.values()),
+  });
+  assert.equal(singleRes.valid, false);
+
+  const doubleRes = validateAssignAction({
+    booking,
+    room: state.rooms.get('203'),
+    rooms: Array.from(state.rooms.values()),
+    bookings: Array.from(state.bookings.values()),
+  });
+  assert.equal(doubleRes.valid, false);
+
+  const familyRes = validateAssignAction({
+    booking,
+    room: state.rooms.get('205'),
+    rooms: Array.from(state.rooms.values()),
+    bookings: Array.from(state.bookings.values()),
+  });
+  assert.equal(familyRes.valid, true);
+});
+
+test('TEST 3: Single booking can receive larger suitable room (double/family)', () => {
+  const state = makeLiveReadyState('11:00');
+  state.applyEvent({
+    id: 1,
+    type: 'guest.arrived',
+    hotel_time: '11:00',
+    data: { booking_id: 'B-SGL', guest_name: 'Solo Guest', room_type: 'single' },
+  });
+  const booking = state.bookings.get('B-SGL')!;
+
+  for (const code of ['201', '203', '205']) {
+    const res = validateAssignAction({
+      booking,
+      room: state.rooms.get(code),
+      rooms: Array.from(state.rooms.values()),
+      bookings: Array.from(state.bookings.values()),
+    });
+    assert.equal(res.valid, true, `Room ${code} should be allowed for a single booking`);
+  }
+});
+
+test('TEST 4: Wheelchair comment requires Floor 1 even when step_free is false', () => {
+  const state = makeLiveReadyState('18:40');
+  state.applyEvent({
+    id: 1,
+    type: 'guest.arrived',
+    hotel_time: '18:40',
+    data: {
+      booking_id: 'B-WC',
+      guest_name: 'Accessibility Guest',
+      room_type: 'double',
+      step_free: false,
+      comment: 'My father uses a wheelchair',
+    },
+  });
+  const booking = state.bookings.get('B-WC')!;
+  assert.equal(booking.stepFree, true);
+  assert.equal(booking.preferences.mandatory.stepFree, true);
+
+  const f2 = validateAssignAction({
+    booking,
+    room: state.rooms.get('204'),
+    rooms: Array.from(state.rooms.values()),
+    bookings: Array.from(state.bookings.values()),
+  });
+  assert.equal(f2.valid, false);
+  assert.match(f2.reason, /Floor 1/i);
+
+  const f1 = validateAssignAction({
+    booking,
+    room: state.rooms.get('104'),
+    rooms: Array.from(state.rooms.values()),
+    bookings: Array.from(state.bookings.values()),
+  });
+  assert.equal(f1.valid, true);
+
+  // Also ensure collective matching preserves Floor 1 step-free room when two arrive together
+  const state2 = makeLiveReadyState('10:00');
+  for (const room of state2.rooms.values()) {
+    if (room.room !== '101' && room.room !== '201') {
+      room.occupied = true;
+      room.occupiedBy = 'OTHER';
+      room.status = 'occupied';
+    }
+  }
+  state2.applyEvent({
+    id: 1,
+    type: 'guest.arrived',
+    hotel_time: '09:58',
+    data: { booking_id: 'B1', guest_name: 'Alex', room_type: 'single', step_free: false },
+  });
+  state2.applyEvent({
+    id: 2,
+    type: 'guest.arrived',
+    hotel_time: '09:59',
+    data: { booking_id: 'B2', guest_name: 'Bea', room_type: 'single', step_free: false, comment: 'Cannot climb stairs' },
+  });
+  const decisions = optimizeCollectiveAllocations({
+    waitingGuests: state2.getWaitingQueue(),
+    upcomingArrivals: [],
+    rooms: Array.from(state2.rooms.values()),
+    allBookings: Array.from(state2.bookings.values()),
+    hotelTime: '10:00',
+  });
+  assert.equal(decisions.find((d) => d.bookingId === 'B2')?.room, '101');
+  assert.equal(decisions.find((d) => d.bookingId === 'B1')?.room, '201');
+});
+
+test('TEST 5: Additional guest comment upgrades single requirement to at least double', () => {
+  const state = makeLiveReadyState('14:39');
+  state.applyEvent({
+    id: 1,
+    type: 'guest.arrived',
+    hotel_time: '14:39',
+    data: {
+      booking_id: 'B-UPG',
+      guest_name: 'Guest U',
+      room_type: 'single',
+      comment: 'My sister is joining me now, so we need a bigger bed than I booked',
+    },
+  });
+
+  const booking = state.bookings.get('B-UPG')!;
+  assert.equal(booking.effectiveMinRoomType, 'double');
+
+  const singleRes = validateAssignAction({
+    booking,
+    room: state.rooms.get('302'),
+    rooms: Array.from(state.rooms.values()),
+    bookings: Array.from(state.bookings.values()),
+  });
+  assert.equal(singleRes.valid, false);
+  assert.match(singleRes.reason, /double/i);
+
+  const doubleRes = validateAssignAction({
+    booking,
+    room: state.rooms.get('303'),
+    rooms: Array.from(state.rooms.values()),
+    bookings: Array.from(state.bookings.values()),
+  });
+  assert.equal(doubleRes.valid, true);
+});
+
+test('TEST 6: Occupied room (including via occupied_by) cannot be cleaned even with forceClean', () => {
+  const state = makeLiveReadyState('14:17');
+  state.applyRoomsResponse({
+    hotel_time: '14:17',
+    rooms: [
+      { room: '304', occupied_by: 'B1580', clean: false, cleaner_inside: false },
+      { room: '303', occupied_by: null, clean: false, cleaner_inside: true },
+    ],
+  });
+
+  const r304 = state.rooms.get('304')!;
+  assert.equal(r304.occupied, true);
+  assert.equal(r304.occupiedBy, 'B1580');
+  assert.equal(r304.dirty, true);
+
+  const occCheck = validateCleanAction({
+    room: r304,
+    activeCleanersCount: 0,
+    pendingCleanRooms: new Set(),
+    forceClean: true, // MUST still reject!
+  });
+  assert.equal(occCheck.valid, false);
+  assert.match(occCheck.reason, /occupied/i);
+
+  const r303 = state.rooms.get('303')!;
+  assert.equal(r303.cleanerInside, true);
+  const insideCheck = validateCleanAction({
+    room: r303,
+    activeCleanersCount: 0,
+    pendingCleanRooms: new Set(),
+    forceClean: true,
+  });
+  assert.equal(insideCheck.valid, false);
+  assert.match(insideCheck.reason, /already active|already being cleaned/i);
+
+  // Also ensure duplicate checked_out event does NOT clear active cleaner on 303
+  state.applyEvent({
+    id: 99,
+    type: 'guest.checked_out',
+    hotel_time: '14:18',
+    data: { booking_id: 'B1575', room: '303' },
+  });
+  assert.equal(state.rooms.get('303')!.cleanerInside, true);
+  assert.equal(state.rooms.get('303')!.cleaning, true);
+});
+
+test('TEST 7: Max 2 cleaners simultaneously', () => {
+  const state = makeLiveReadyState('13:00');
+  state.applyRoomsResponse({
+    hotel_time: '13:00',
+    rooms: [
+      { room: '101', occupied_by: null, clean: false, cleaner_inside: true },
+      { room: '102', occupied_by: null, clean: false, cleaner_inside: true },
+      { room: '103', occupied_by: null, clean: false, cleaner_inside: false },
+    ],
+  });
+
+  assert.equal(state.getActiveCleanersCount(), 2);
+  const check = validateCleanAction({
+    room: state.rooms.get('103'),
+    activeCleanersCount: state.getActiveCleanersCount(),
+    pendingCleanRooms: new Set(),
+  });
+  assert.equal(check.valid, false);
+  assert.match(check.reason, /2 cleaners/i);
+});
+
+test('TEST 8: Max 1 repair person simultaneously and safety prioritized first', () => {
+  const state = makeLiveReadyState('13:00');
+  state.ensureMaintenanceTicket('201', 'TV remote broken', '12:50', 'normal');
+  state.ensureMaintenanceTicket('304', 'Door lock broken — unsafe to stay', '12:55', 'safety');
+
+  const recs = prioritizeRepairJobs({
+    tickets: Array.from(state.maintenanceTickets.values()),
+    rooms: Array.from(state.rooms.values()),
+    hotelTime: '13:00',
+    activeRepairCount: 0,
+    pendingRepairRooms: new Set(),
+  });
+  assert.equal(recs[0].room, '304');
+
+  const busyCheck = validateRepairAction({
+    room: state.rooms.get('201'),
+    activeRepairCount: 1,
+    pendingRepairRooms: new Set(),
+  });
+  assert.equal(busyCheck.valid, false);
+});
+
+test('TEST 9: Newer booking.changed overrides stale /bookings report while report backfills missing fields', () => {
+  const state = makeLiveReadyState('12:15');
+
+  // Arrival event arrives without room_type or guest_name
+  state.applyEvent({
+    id: 5,
+    type: 'guest.arrived',
+    hotel_time: '12:10',
+    data: { booking_id: 'B-BACKFILL' },
+  });
+  assert.equal(state.bookings.get('B-BACKFILL')?.roomTypeKnown, false);
+
+  // Newer event cancels B-STALE
+  state.applyEvent({
+    id: 6,
+    type: 'booking.cancelled',
+    hotel_time: '12:12',
+    data: { booking_id: 'B-STALE', guest_name: 'Frank' },
+  });
+
+  // Newer booking.changed upgrades B-CHG to family
+  state.applyEvent({
+    id: 7,
+    type: 'booking.changed',
+    hotel_time: '12:13',
+    data: { booking_id: 'B-CHG', room_type: 'family', comment: 'wheelchair user' },
+  });
+
+  // Stale hourly report arrives
+  state.applyBookingsReport({
+    hotel_time: '12:15',
+    bookings: [
+      { booking_id: 'B-BACKFILL', guest_name: 'Real Guest Name', room_type: 'double', status: 'confirmed' },
+      { booking_id: 'B-STALE', guest_name: 'Frank', room_type: 'double', status: 'confirmed' },
+      { booking_id: 'B-CHG', guest_name: 'Changed Guest', room_type: 'single', status: 'confirmed' },
+    ],
+  });
+
+  // Backfilled static fields, kept newer arrived status
+  const bf = state.bookings.get('B-BACKFILL')!;
+  assert.equal(bf.guestName, 'Real Guest Name');
+  assert.equal(bf.requestedRoomType, 'double');
+  assert.equal(bf.roomTypeKnown, true);
+  assert.equal(bf.status, 'arrived');
+
+  // Newer cancellation NOT overwritten by stale confirmed report
+  assert.equal(state.bookings.get('B-STALE')?.status, 'cancelled');
+
+  // Newer room_type & step_free NOT overwritten by stale single report
+  const chg = state.bookings.get('B-CHG')!;
+  assert.equal(chg.requestedRoomType, 'family');
+  assert.equal(chg.stepFree, true);
+  assert.equal(chg.guestName, 'Changed Guest');
+});
+
+test('TEST 10: Cancelled bookings cannot receive new room assignments (nor be reopened by stale create)', () => {
+  const state = makeLiveReadyState('09:45');
+  state.applyEvent({
+    id: 1,
+    type: 'booking.cancelled',
+    hotel_time: '09:19',
+    data: { booking_id: 'B-CAN' },
+  });
+  // Out-of-order stale booking.created arrives after cancellation
+  state.applyEvent({
+    id: 2,
+    type: 'booking.created',
+    hotel_time: '09:45',
+    data: { booking_id: 'B-CAN', guest_name: 'OutOfOrder', room_type: 'single' },
+  });
+  const booking = state.bookings.get('B-CAN')!;
+  assert.equal(booking.status, 'cancelled');
+
+  const check = validateAssignAction({
+    booking,
+    room: state.rooms.get('201'),
+    rooms: Array.from(state.rooms.values()),
+    bookings: Array.from(state.bookings.values()),
+  });
+  assert.equal(check.valid, false);
+  assert.match(check.reason, /cancelled/i);
+});
+
+test('TEST 11: Duplicate events (event_id) do not cause duplicate actions', async () => {
+  let callCount = 0;
+  const api = new HotelApiClient({
+    baseUrl: 'https://example.test/api/hotel/v1',
+    apiKey: 'test-key',
+    rps: 4,
+    fetchFn: async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return makeJsonResponse({
+          events: [
+            { event_id: 'E-1', type: 'guest.arrived', occurred_at: '09:00', data: { booking_id: 'A' } },
+            { event_id: 'E-2', type: 'guest.arrived', occurred_at: '09:01', data: { booking_id: 'B' } },
+          ],
+          next: 2,
+          has_more: true,
+        });
+      }
+      return makeJsonResponse({
+        events: [
+          { event_id: 'E-2', type: 'guest.arrived', occurred_at: '09:01', data: { booking_id: 'B' } },
+          { event_id: 'E-3', type: 'guest.arrived', occurred_at: '09:02', data: { booking_id: 'C' } },
+        ],
+        next: 3,
+        has_more: false,
+      });
+    },
+  });
+
+  const sync = new EventSyncEngine();
+  const res = await sync.pollNewEvents(api);
+  assert.equal(res.newEvents.length, 3);
+  assert.equal(res.duplicates, 1);
+  assert.equal(sync.getCursor(), 3);
+});
+
+test('TEST 12: Waiting guests are reconsidered immediately when cleaning.finished arrives', async () => {
+  let assignedRoom: string | null = null;
+  let step = 0;
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url, init) => {
+        if (init?.method === 'POST' && url.endsWith('/assign')) {
+          const body = JSON.parse(String(init.body));
+          assignedRoom = body.room;
+          return makeJsonResponse({ ok: true });
+        }
+        if (url.endsWith('/status')) return makeJsonResponse({ hotel_time: step === 0 ? '11:00' : '11:10', status: 'running' });
+        if (url.endsWith('/rooms')) {
+          return makeJsonResponse({
+            rooms: allRoomCodes().map((r) => ({
+              room: r,
+              occupied_by: r === '203' ? null : 'OCC',
+              clean: step > 0 && r === '203',
+              cleaner_inside: step === 0 && r === '203',
+            })),
+          });
+        }
+        if (url.endsWith('/bookings')) {
+          return makeJsonResponse({
+            bookings: [{ booking_id: 'B-WAIT', guest_name: 'Waiter', room_type: 'double', status: 'arrived' }],
+          });
+        }
+        if (url.includes('/events')) {
+          if (step === 0) {
+            return makeJsonResponse({
+              events: [{ event_id: 'E1', type: 'guest.arrived', occurred_at: '11:00', data: { booking_id: 'B-WAIT', guest_name: 'Waiter', room_type: 'double' } }],
+              next: 1,
+              has_more: false,
+            });
+          }
+          return makeJsonResponse({
+            events: [{ event_id: 'E2', type: 'cleaning.finished', occurred_at: '11:10', data: { room: '203' } }],
+            next: 2,
+            has_more: false,
+          });
+        }
+        return makeJsonResponse({});
+      },
+    }),
+  });
+
+  await controller.executeCycle();
+  assert.equal(assignedRoom, null, 'Room 203 is still cleaning in step 0');
+
+  step = 1;
+  await controller.executeCycle();
+  assert.equal(assignedRoom, '203', 'Waiting guest must be assigned immediately once cleaning.finished arrives');
+});
+
+test('TEST 13: Two rooms required ready before a deadline are cleaned in parallel (2 cleaners)', async () => {
+  const cleanedRooms: string[] = [];
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url, init) => {
+        if (init?.method === 'POST' && url.endsWith('/clean')) {
+          const body = JSON.parse(String(init.body));
+          cleanedRooms.push(body.room);
+          return makeJsonResponse({ ok: true });
+        }
+        if (url.endsWith('/status')) return makeJsonResponse({ hotel_time: '15:00', status: 'running' });
+        if (url.endsWith('/rooms')) {
+          return makeJsonResponse({
+            rooms: allRoomCodes().map((r) => ({
+              room: r,
+              occupied_by: null,
+              clean: r !== '202' && r !== '405',
+              cleaner_inside: false,
+            })),
+          });
+        }
+        if (url.endsWith('/bookings')) return makeJsonResponse({ bookings: [] });
+        if (url.includes('/events')) {
+          return makeJsonResponse({
+            events: [
+              {
+                event_id: 'N-PAR',
+                type: 'notice',
+                occurred_at: '15:00',
+                data: {
+                  notice_id: 'N-PAR',
+                  text: 'VIP audit team arrives soon. Rooms 202 and 405 must be empty and clean by 16:00 and stay that way for one hour.',
+                },
+              },
+            ],
+            next: 1,
+            has_more: false,
+          });
+        }
+        return makeJsonResponse({});
+      },
+    }),
+  });
+
+  await controller.executeCycle();
+  assert.deepEqual(cleanedRooms.sort(), ['202', '405']);
+  const inc = controller.state.incidents.get('N-PAR')!;
+  assert.notEqual(inc.status, 'resolved', 'Notice must NOT resolve on dispatch before cleaning completes');
+});
+
+test('TEST 14: Occupied notice-target room is relocated first, then cleaned safely', async () => {
+  const actions: string[] = [];
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url, init) => {
+        if (init?.method === 'POST' && url.endsWith('/assign')) {
+          const body = JSON.parse(String(init.body));
+          actions.push(`assign:${body.booking_id}->${body.room}`);
+          return makeJsonResponse({ ok: true });
+        }
+        if (init?.method === 'POST' && url.endsWith('/clean')) {
+          const body = JSON.parse(String(init.body));
+          actions.push(`clean:${body.room}`);
+          return makeJsonResponse({ ok: true });
+        }
+        if (url.endsWith('/status')) return makeJsonResponse({ hotel_time: '14:10', status: 'running' });
+        if (url.endsWith('/rooms')) {
+          return makeJsonResponse({
+            rooms: allRoomCodes().map((r) => ({
+              room: r,
+              occupied_by: r === '304' ? 'B-OCC' : null,
+              clean: r !== '304',
+              cleaner_inside: false,
+            })),
+          });
+        }
+        if (url.endsWith('/bookings')) {
+          return makeJsonResponse({
+            bookings: [
+              { booking_id: 'B-OCC', guest_name: 'Occupant', room_type: 'double', status: 'checked_in', room: '304' },
+            ],
+          });
+        }
+        if (url.includes('/events')) {
+          return makeJsonResponse({
+            events: [
+              {
+                event_id: 'N-REL',
+                type: 'notice',
+                occurred_at: '14:10',
+                data: {
+                  notice_id: 'N-REL',
+                  text: 'Compliance visit: room 304 must be vacant and clean by 17:00 and held for 60 minutes.',
+                },
+              },
+            ],
+            next: 1,
+            has_more: false,
+          });
+        }
+        return makeJsonResponse({});
+      },
+    }),
+  });
+
+  await controller.executeCycle();
+  assert.ok(actions.length >= 2, `Expected relocate + clean, got ${JSON.stringify(actions)}`);
+  assert.ok(actions[0].startsWith('assign:B-OCC->'), 'Must relocate occupant BEFORE cleaning');
+  assert.notEqual(actions[0], 'assign:B-OCC->304');
+  assert.equal(actions[1], 'clean:304', 'Must clean room 304 only after relocation');
+});
+
+test('TEST 15: Novel notice interpreted generically without hardcoding practice text', () => {
+  const state = makeLiveReadyState('13:15');
+  state.rooms.get('202')!.occupied = true;
+  state.rooms.get('202')!.occupiedBy = 'B-202';
+  state.rooms.get('202')!.status = 'occupied';
+
+  const notice = analyzeNoticeDeterministic({
+    noticeId: 'N-NOVEL',
+    text: 'Urgent notice: Floor 2 and rooms 301-302 are closed for water leak inspection until 16:30. No new assignments.',
+    hotelTime: '13:15',
+    rooms: Array.from(state.rooms.values()),
+    bookings: [],
+  });
+
+  assert.equal(notice.severity, 'critical');
+  assert.ok(notice.affectedFloors.includes(2));
+  assert.ok(notice.affectedRooms.includes('301'));
+  assert.ok(notice.affectedRooms.includes('302'));
+  assert.equal(notice.deadline, '16:30');
+  assert.ok(notice.prohibitedOperations.includes('no_assign'));
+  assert.ok(notice.actions.some((a) => a.actionType === 'restrict_floor'));
+  assert.ok(notice.actions.some((a) => a.actionType === 'manual_alert' && a.description.includes('202')));
+});
+
+test('TEST 16: Safety and refund messages escalate with accurate topics and reply-once guard', () => {
+  const state = makeLiveReadyState('15:00');
+  const safetyRes = state.applyEvent({
+    id: 50,
+    type: 'message.received',
+    hotel_time: '15:00',
+    data: {
+      message_id: 'M-SAFE',
+      room: '204',
+      guest_name: 'Hannah',
+      text: 'There is smoke and sparks coming from the power outlet in room 204!',
+    },
+  });
+  const sMsg = safetyRes.messageToAnalyze!;
+  assert.equal(sMsg.isSafety, true);
+  assert.equal(sMsg.escalate, true);
+  assert.ok(sMsg.topics.includes('safety'));
+  assert.equal(sMsg.deadline, '15:30');
+  assert.ok(state.maintenanceTickets.size >= 1);
+
+  const refundAnalysis = classifyMessageDeterministic(
+    { text: 'The room was noisy last night, I want a refund please.', room: '302' },
+    Array.from(state.rooms.values()),
+  );
+  assert.ok(refundAnalysis.topics.includes('refund'));
+  assert.ok(refundAnalysis.topics.includes('noise'));
+  assert.equal(refundAnalysis.escalate, true);
+  for (const t of refundAnalysis.topics) {
+    assert.ok((ALLOWED_TOPICS as readonly string[]).includes(t));
+  }
+
+  state.applyEvent({
+    id: 60,
+    type: 'message.received',
+    hotel_time: '16:00',
+    data: { message_id: 'M-REF', text: 'I demand a refund', room: '302' },
+  });
+  const rMsg = state.messages.get('M-REF')!;
+  assert.equal(
+    validateReplyAction({ message: rMsg, text: 'We will issue you a full refund right away.', topics: ['refund'], escalate: true }).valid,
+    false,
+  );
+  const okReply = validateReplyAction({
+    message: rMsg,
+    text: 'We have escalated your refund request to management for review.',
+    topics: ['refund'],
+    escalate: false,
+  });
+  assert.equal(okReply.valid, true);
+  assert.equal(okReply.enforcedEscalate, true);
+
+  state.recordReplySent('M-REF', 'Sent', ['refund'], true, 'rule');
+  assert.equal(
+    validateReplyAction({ message: state.messages.get('M-REF'), text: 'Again', topics: ['refund'], escalate: true }).valid,
+    false,
+  );
+});
+
+test('TEST 17: Global rolling-window rate limiter enforces <= 4 req/s across concurrent requests', async () => {
+  const timestamps: number[] = [];
+  const api = new HotelApiClient({
+    baseUrl: 'https://example.test/api/hotel/v1',
+    apiKey: 'test-key',
+    rps: 4,
+    fetchFn: async () => {
+      timestamps.push(Date.now());
+      return makeJsonResponse({ hotel_time: '10:00', status: 'running' });
+    },
+  });
+
+  await Promise.all(Array.from({ length: 5 }, () => api.getStatus()));
+  assert.equal(timestamps.length, 5);
+  const elapsedForFive = timestamps[4] - timestamps[0];
+  assert.ok(elapsedForFive >= 950, `Expected 5th request delayed by rolling 1s window (>=950ms), got ${elapsedForFive}ms`);
+});
+
+test('TEST 18: Uncertain POST responses (timeout / 5xx) reconcile state and never blindly retry /reply', async () => {
+  let assignCalls = 0;
+  const controllerAssign = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url, init) => {
+        if (init?.method === 'POST' && url.endsWith('/assign')) {
+          assignCalls += 1;
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'AbortError';
+          throw err;
+        }
+        if (url.endsWith('/status')) return makeJsonResponse({ hotel_time: '10:05', status: 'running' });
+        if (url.endsWith('/rooms')) return makeJsonResponse({ rooms: [{ room: '201', occupied_by: 'B-TO', clean: true, cleaner_inside: false }] });
+        if (url.endsWith('/bookings')) {
+          return makeJsonResponse({ bookings: [{ booking_id: 'B-TO', guest_name: 'Tim', room_type: 'single', status: 'checked_in', room: '201' }] });
+        }
+        return makeJsonResponse({});
+      },
+    }),
+  });
+  controllerAssign.state.applyRoomsResponse({
+    hotel_time: '10:00',
+    rooms: [{ room: '201', occupied_by: null, clean: true, cleaner_inside: false }],
+  });
+  controllerAssign.state.applyEvent({
+    id: 1,
+    type: 'guest.arrived',
+    hotel_time: '10:00',
+    data: { booking_id: 'B-TO', guest_name: 'Tim', room_type: 'single' },
+  });
+  const assignRes = await controllerAssign.performAssign('B-TO', '201', 'Timeout test', 'rule', false);
+  assert.equal(assignCalls, 1, 'Timed-out POST must NOT be blindly retried');
+  assert.equal(assignRes.ok, true);
+  assert.match(assignRes.message, /reconciliation/i);
+
+  // Uncertain POST /reply (HTTP 502) must NOT be retried on subsequent calls
+  let replyCalls = 0;
+  const controllerReply = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url, init) => {
+        if (init?.method === 'POST' && url.endsWith('/reply')) {
+          replyCalls += 1;
+          return makeJsonResponse({ error: 'Bad gateway' }, 502);
+        }
+        if (url.endsWith('/status')) return makeJsonResponse({ hotel_time: '10:10', status: 'running' });
+        if (url.endsWith('/rooms')) return makeJsonResponse({ rooms: [] });
+        if (url.endsWith('/bookings')) return makeJsonResponse({ bookings: [] });
+        return makeJsonResponse({});
+      },
+    }),
+  });
+  controllerReply.state.applyEvent({
+    id: 2,
+    type: 'message.received',
+    hotel_time: '10:10',
+    data: { message_id: 'M-502', text: 'Is breakfast included?', room: '101' },
+  });
+  const r1 = await controllerReply.performReply('M-502', 'Thank you, we will confirm breakfast details shortly.', ['question'], false, 'rule', 'test');
+  const r2 = await controllerReply.performReply('M-502', 'Retry attempt', ['question'], false, 'rule', 'test');
+  assert.equal(r1.ok, false);
+  assert.equal(r2.ok, false);
+  assert.equal(replyCalls, 1, 'Uncertain POST /reply must NOT blindly retry');
+  assert.match(r2.message, /reply-once/i);
+});
+
+test('TEST 19: Slow or unavailable Gemini service does not block core hotel operations', async () => {
+  let assignedRoom = '';
+  // Stub Gemini service that hangs longer than the cycle
+  const slowGemini = {
+    isAvailable: true,
+    async generateStructuredJson() {
+      await new Promise((r) => setTimeout(r, 2_000));
+      return { ok: false as const, error: 'timeout' };
+    },
+  } as unknown as GeminiService;
+
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: false,
+    gemini: slowGemini,
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url, init) => {
+        if (init?.method === 'POST' && url.endsWith('/assign')) {
+          assignedRoom = String(JSON.parse(String(init.body)).room);
+          return makeJsonResponse({ ok: true });
+        }
+        if (url.endsWith('/status')) return makeJsonResponse({ hotel_time: '11:00', status: 'running' });
+        if (url.endsWith('/rooms')) {
+          return makeJsonResponse({
+            rooms: allRoomCodes().map((r) => ({ room: r, occupied_by: null, clean: true, cleaner_inside: false })),
+          });
+        }
+        if (url.endsWith('/bookings')) return makeJsonResponse({ bookings: [] });
+        if (url.includes('/events')) {
+          return makeJsonResponse({
+            events: [
+              {
+                event_id: 'E-FAST',
+                type: 'guest.arrived',
+                occurred_at: '11:00',
+                data: { booking_id: 'B-FAST', guest_name: 'Fast', room_type: 'double', comment: 'quiet room please' },
+              },
+            ],
+            next: 1,
+            has_more: false,
+          });
+        }
+        return makeJsonResponse({});
+      },
+    }),
+  });
+
+  const start = Date.now();
+  await controller.executeCycle();
+  const elapsed = Date.now() - start;
+  // 5 API calls at 4 req/s take ~1000ms; hanging Gemini stub takes 2000ms+ (must not stall cycle)
+  assert.ok(elapsed < 1_800, `Cycle must not block on slow Gemini (${elapsed}ms)`);
+  assert.ok(
+    assignedRoom.endsWith('3') || assignedRoom.endsWith('4') || assignedRoom.endsWith('5'),
+    `Expected double or family room to be assigned, got "${assignedRoom}"`,
+  );
+});
+
+test('TEST 20: Automation stops issuing writes when official day finishes', async () => {
+  const postCalls: string[] = [];
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url, init) => {
+        if (init?.method === 'POST') postCalls.push(url);
+        if (url.endsWith('/status')) return makeJsonResponse({ hotel_time: '22:00', status: 'finished', finished: true });
+        if (url.endsWith('/rooms')) return makeJsonResponse({ rooms: [{ room: '101', occupied_by: null, clean: false, cleaner_inside: false }] });
+        if (url.endsWith('/bookings')) return makeJsonResponse({ bookings: [] });
+        if (url.includes('/events')) return makeJsonResponse({ events: [], next: 0, has_more: false });
+        return makeJsonResponse({});
+      },
+    }),
+  });
+
+  await controller.executeCycle();
+  assert.equal(controller.getSnapshot().engineMode, 'finished');
+  assert.equal(controller.getSnapshot().runDayFinished, true);
+
+  const assignRes = await controller.performAssign('B1', '101', 'After finish', 'manual', false);
+  const cleanRes = await controller.performClean('101', 'After finish', 'manual', false);
+  assert.equal(assignRes.ok, false);
+  assert.equal(cleanRes.ok, false);
+  assert.equal(postCalls.length, 0, 'No POST writes may be issued after the hotel day finishes');
+});
+
+test('TEST 21: syncOnce performs read-only GETs and distinguishes 409/401/429 states', async () => {
+  const seenCalls: Array<{ method: string; path: string }> = [];
+  const controller409 = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url, init) => {
+        seenCalls.push({ method: init?.method ?? 'GET', path: new URL(url).pathname + new URL(url).search });
+        return makeJsonResponse({ error: 'No hotel day is running. Start one on your interview page.' }, 409);
+      },
+    }),
+  });
+
+  const res409 = await controller409.syncOnce();
+  const snap409 = controller409.getSnapshot();
+  assert.equal(res409.ok, false);
+  assert.equal(snap409.apiHealth.connectionState, 'no_active_day');
+  assert.equal(snap409.apiHealth.currentRpsCap, 4);
+  assert.equal(snap409.summary.cleanAvailableRooms, 0, 'Unfetched placeholder rooms must NOT count as Ready');
+  assert.ok(snap409.rooms.every((r) => r.status === 'unknown' && r.hasLiveData === false));
+  assert.ok(seenCalls.every((c) => c.method === 'GET'), 'Connectivity sync must never send POST requests');
+  assert.equal(snap409.apiHealth.endpointDiagnostics.length, 4);
+  assert.deepEqual(
+    seenCalls.map((c) => c.path),
+    ['/api/hotel/v1/status', '/api/hotel/v1/rooms', '/api/hotel/v1/bookings', '/api/hotel/v1/events?after=0'],
+  );
+
+  const authClient = new HotelApiClient({
+    baseUrl: 'https://example.test/api/hotel/v1',
+    apiKey: 'wrong-key',
+    rps: 4,
+    fetchFn: async () => makeJsonResponse({ error: 'Your key is missing or wrong.' }, 401),
+  });
+  await assert.rejects(() => authClient.getStatus());
+  assert.equal(authClient.getHealthStats().connectionState, 'auth_failed');
+
+  const rlClient = new HotelApiClient({
+    baseUrl: 'https://example.test/api/hotel/v1',
+    apiKey: 'test-key',
+    rps: 4,
+    maxRetries: 0,
+    fetchFn: async () => makeJsonResponse({ error: 'Too many requests' }, 429),
+  });
+  await assert.rejects(() => rlClient.getStatus());
+  assert.equal(rlClient.getHealthStats().connectionState, 'rate_limited');
+});
+
+test('TEST 22: HTTP 410 reports day_finished (not disconnected), stops cleanly, and reactivates on a new day', async () => {
+  let dayActive = false;
+  let roomsCallsWhileFinished = 0;
+
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url) => {
+        if (url.endsWith('/status')) {
+          return dayActive
+            ? makeJsonResponse({ hotel_time: '06:05', status: 'running', running: true, finished: false })
+            : makeJsonResponse({ hotel_time: '22:00', running: false, finished: true });
+        }
+        if (!dayActive) {
+          if (url.endsWith('/rooms')) roomsCallsWhileFinished += 1;
+          return makeJsonResponse({ error: 'The hotel day is over.' }, 410);
+        }
+        if (url.endsWith('/rooms')) {
+          return makeJsonResponse({
+            hotel_time: '06:05',
+            rooms: allRoomCodes().map((r) => ({ room: r, occupied_by: null, clean: true, cleaner_inside: false })),
+          });
+        }
+        if (url.endsWith('/bookings')) return makeJsonResponse({ hotel_time: '06:05', bookings: [] });
+        if (url.includes('/events')) return makeJsonResponse({ events: [], next: 0, has_more: false });
+        return makeJsonResponse({});
+      },
+    }),
+  });
+
+  // Initial sync sees 200 on /status (finished) and 410 on /rooms, /bookings, /events
+  const syncRes = await controller.syncOnce();
+  assert.equal(syncRes.ok, false);
+  assert.equal(controller.getSnapshot().apiHealth.connectionState, 'day_finished');
+  assert.equal(controller.getSnapshot().runDayFinished, true);
+  assert.match(syncRes.message, /finished/i);
+
+  // executeCycle MUST NOT throw or poll /rooms while day is finished
+  roomsCallsWhileFinished = 0;
+  await controller.executeCycle();
+  assert.equal(roomsCallsWhileFinished, 0, 'Must not poll /rooms after /status confirms day finished');
+  assert.equal(controller.getSnapshot().engineMode, 'finished');
+
+  // When a new active hotel day starts later, Sync Now clears stale runDayFinished & restores connected state
+  dayActive = true;
+  const syncNew = await controller.syncOnce();
+  assert.equal(syncNew.ok, true);
+  assert.equal(controller.getSnapshot().runDayFinished, false);
+  assert.equal(controller.getSnapshot().apiHealth.connectionState, 'connected');
+  assert.equal(controller.getSnapshot().engineMode, 'idle');
+
+  // Verify backend_unavailable (503) and network_error states
+  const svcClient = new HotelApiClient({
+    baseUrl: 'https://example.test/api/hotel/v1',
+    apiKey: 'test-key',
+    rps: 4,
+    maxRetries: 0,
+    fetchFn: async () => makeJsonResponse({ error: 'Service unavailable' }, 503),
+  });
+  await assert.rejects(() => svcClient.getStatus());
+  assert.equal(svcClient.getHealthStats().connectionState, 'backend_unavailable');
+
+  const netClient = new HotelApiClient({
+    baseUrl: 'https://example.test/api/hotel/v1',
+    apiKey: 'test-key',
+    rps: 4,
+    maxRetries: 0,
+    fetchFn: async () => {
+      throw new TypeError('fetch failed');
+    },
+  });
+  await assert.rejects(() => netClient.getStatus());
+  assert.equal(netClient.getHealthStats().connectionState, 'network_error');
+});
