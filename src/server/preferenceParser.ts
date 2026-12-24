@@ -73,8 +73,15 @@ export function parsePreferencesDeterministic(
     mandatoryNotes.push('step_free flag requires Floor 1');
   }
 
+  // Mobility equipment and explicit inability to navigate stairs require step-free access.
+  const usesMobilityEquipment = /\bmobility (?:chair|scooter)\b/i.test(raw);
+  const cannotNavigateStairs =
+    /\b(?:cannot|can['\u2019]t|unable to) (?:use|climb|take|manage|go up|go down) (?:any |the )?(?:stairs|steps)\b/i.test(raw) ||
+    /\b(?:climbing|using|taking) (?:the )?(?:stairs|steps) (?:is|are) (?:impossible|unsafe)\b/i.test(raw) ||
+    /\b(?:cannot|can['\u2019]t|unable to) carry [^.!?]{1,50} (?:up|down) (?:the )?(?:stairs|steps)\b/i.test(raw);
+
   // Mandatory accessibility / mobility cues (even when step_free flag is false)
-  if (
+  if (usesMobilityEquipment || cannotNavigateStairs ||
     /\b(wheel[- ]?chair|step[- ]?free|no stairs|cannot (?:use|climb|take|do|manage) stairs|can't (?:use|climb|take|do|manage) stairs|unable to (?:use|climb) stairs|limited mobility|mobility (?:issue|aid|impair|restrict|problem|needs)|walker|crutches|rollator|ground floor (?:only|required|needed|must|essential)|floor 1 (?:only|required|needed|must)|first floor (?:only|required|needed|must)|must be (?:on )?(?:floor 1|ground floor|1st floor)|accessible room|disabled access|handicap|stroller.*no lift|broken leg|hip replacement|bad knee[s]?.*stairs)\b/i.test(
       raw,
     )
@@ -173,10 +180,14 @@ export function parsePreferencesDeterministic(
       raw,
     );
 
+  const bookedForTwo =
+    /\b(?:room|space) for (?:two|2)\b/i.test(raw) ||
+    /\b(?:bring|bringing|travelling with|traveling with) (?:a |my )?plus[- ]one\b/i.test(raw);
+
   if (familyRequest) {
     minRoomType = 'family';
     mandatoryNotes.push('Comment requires family room capacity (min: family)');
-  } else if (extraPersonJoining || biggerBedOrSpace) {
+  } else if (extraPersonJoining || biggerBedOrSpace || bookedForTwo) {
     // If single was booked, definitely upgrade mandatory minimum to double.
     // If double was already booked and they explicitly ask for a bigger room/bed than booked or an extra person joining, upgrade to family.
     if (!bookedRoomType || bookedRoomType === 'single') {

@@ -9,6 +9,7 @@
  *   npm run cli -- --check-only
  */
 import { loadConfig } from '../src/server/config.ts';
+import { reserveLocalHotelWriter } from '../src/server/localWriterLock.ts';
 import { StayPilotController } from '../src/server/controllerEngine.ts';
 
 const args = process.argv.slice(2);
@@ -64,6 +65,7 @@ async function main() {
     process.exit(res.ok ? 0 : 1);
   }
 
+  await reserveLocalHotelWriter();
   console.log('Starting autonomous monitoring loop (press Ctrl+C to stop)...');
   const started = controller.start();
   if (!started.ok) {
@@ -84,4 +86,8 @@ const shutdown = () => {
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
 
-void main();
+void main().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : 'StayPilot could not start.');
+  unsubscribe();
+  process.exitCode = 1;
+});

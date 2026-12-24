@@ -17,7 +17,7 @@ async function main() {
   });
 
   console.log(`\n=== STAYPILOT STRICT INTERNAL EVALUATION (${report.label}) ===`);
-  console.log(`Estimated Total Score (Hybrid AI): ${report.estimatedTotalScore}/100 (Previous Official Practice: 47/100)`);
+  console.log(`Estimated Total Score (${modeArg === 'rules_only' ? 'Rules Only' : 'Simulated Hybrid AI'}): ${report.estimatedTotalScore}/100 (Previous Official Practice: 47/100)`);
   if (report.hybridComparison) {
     console.log(`Hybrid AI vs Rules Only: ${report.hybridComparison.hybridAiScore}/100 vs ${report.hybridComparison.rulesOnlyScore}/100`);
   }
@@ -42,6 +42,17 @@ async function main() {
     for (const f of report.failureTimeline.slice(0, 30)) {
       console.log(`  [${f.category}] ${f.scenarioId} @ ${f.hotelTime}: ${f.summary} — ${f.reason} (${f.sourceLocation})`);
     }
+  }
+
+  if (args.includes('--ci') && (
+    report.totalFailed > 0 ||
+    report.totalInvalidActions > 0 ||
+    report.totalDeadlineViolations > 0 ||
+    report.estimatedTotalScore < 100 ||
+    (report.hybridComparison?.rulesOnlyScore ?? 100) < 100 ||
+    report.fullDayRuns.some((day) => day.totalScore < 100)
+  )) {
+    process.exitCode = 1;
   }
 }
 

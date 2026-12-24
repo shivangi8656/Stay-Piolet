@@ -146,3 +146,23 @@ Coverage includes:
 - Because the live assessment API may evolve response envelopes between runs, the normalizer in `stateManager.ts` and `eventSyncEngine.ts` defensively reads canonical field names (`booking_id`, `room`, `hotel_time`, `events`, `next_cursor`, etc.) while keeping the raw payload attached—never inventing undocumented endpoints or fictional room amenities.
 - Local room/floor restrictions triggered by incident notices prevent StayPilot from assigning rooms inside restricted zones, while leaving physical guest relocations flagged for explicit operator review to avoid unnecessary disruption.
 - Runtime logs (`logs/*.jsonl`) and `.env` are excluded from Git via `.gitignore` to protect credentials and run data.
+
+## Verification and deployment
+
+Run `npm ci`, `npm run lint`, `npm test`, `npm run build`, `npm run test:integration`
+and `npm run eval -- --ci`. Integration tests launch the built Express app with a
+loopback mock hotel. The Eval uses synthetic hotel data and a simulated Gemini
+adapter. CI runs these checks on repair branches and main with no live credentials.
+
+The local dashboard binds to `127.0.0.1` and defaults to
+`http://127.0.0.1:3000`. A credentialed web process and headless writer share an
+exclusive OS lock on the machine. The headless `--check-only` command remains
+read-only and may run while the dashboard owns the lock.
+
+`render.yaml` configures an authenticated HTTPS dashboard backed by Express.
+It deploys main after CI passes and requires an authorized Render account and
+approval of the listed paid plan before provisioning. Use the server-side
+`STAYPILOT_OPERATOR_PASSWORD` with username `operator`. Keep the hotel API key in
+the local environment until a cross-host writer lock is available. Public mode
+requires the built application and currently refuses live hotel credentials.
+The Render blueprint leaves live keys unset.
