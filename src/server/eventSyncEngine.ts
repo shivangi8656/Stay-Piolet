@@ -58,7 +58,7 @@ export function extractEventPage(raw: unknown, currentCursor: string | number): 
           hasNextField !== undefined &&
             hasNextField !== null &&
             String(hasNextField) !== String(currentCursor) &&
-            events.length > 0,
+            events.length >= 50,
         );
 
   return { events, nextCursor, hasMore };
@@ -106,14 +106,22 @@ export class EventSyncEngine {
   /**
    * Fetches all available new events using cursor pagination (capped to 10 pages per tick to stay polite).
    */
-  async pollNewEvents(api: HotelApiClient): Promise<{ newEvents: RawHotelEvent[]; duplicates: number }> {
+  async pollNewEvents(api: HotelApiClient): Promise<{ newEvents: RawHotelEvent[]; duplicates: number; partialError?: string; partialFailure?: unknown }> {
     const newEvents: RawHotelEvent[] = [];
     let duplicates = 0;
     const maxPages = 10;
 
     for (let page = 0; page < maxPages; page += 1) {
       const prevCursor = this.cursor;
-      const raw = await api.getEvents(this.cursor);
+      let raw: unknown;
+      try {
+        raw = await api.getEvents(this.cursor);
+      } catch (err) {
+        // The preceding page is already deduplicated and its cursor committed.
+        // Deliver it before retrying the failed page next cycle.
+        if (newEvents.length > 0) return { newEvents, duplicates, partialError: 'A later event page failed; remaining pages will be retried.', partialFailure: err };
+        throw err;
+      }
       const parsed = extractEventPage(raw, this.cursor);
 
       for (const evt of parsed.events) {

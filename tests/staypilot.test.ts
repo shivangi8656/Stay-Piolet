@@ -1345,3 +1345,77 @@ test('TEST 30: Multilingual guest messages classify topics and escalate safety/r
   assert.equal(zhSafety.escalate, true);
 });
 
+
+// Production-gap regressions from the 71/100 official practice review.
+test('TEST 31: Nine equally flexible arrivals can use the ninth and later eligible rooms', () => {
+  const state = makeLiveReadyState('14:00');
+  for (let i = 1; i <= 9; i += 1) {
+    state.applyEvent({ event_id: i, type: 'guest.arrived', occurred_at: '14:00', data: { booking_id: 'B-WAVE-' + i, room_type: 'single', step_free: false } });
+  }
+  const bookings = Array.from(state.bookings.values());
+  const decisions = optimizeCollectiveAllocations({ waitingGuests: state.getWaitingQueue(), upcomingArrivals: [], rooms: Array.from(state.rooms.values()), allBookings: bookings, hotelTime: state.hotelTime });
+  assert.equal(decisions.length, 9);
+  assert.equal(new Set(decisions.map((d) => d.room)).size, 9);
+});
+
+test('TEST 32: Stale hourly booking occupancy never covers up a verified vacant room', () => {
+  const state = makeLiveReadyState('14:00');
+  state.applyBookingsReport({ hotel_time: '14:00', bookings: [
+    { booking_id: 'B-PREVIOUS', status: 'checked_in', room: '203', room_type: 'double' },
+    { booking_id: 'B-ARRIVAL', status: 'confirmed', room_type: 'double' },
+  ] });
+  state.applyEvent({ event_id: 100, type: 'guest.arrived', occurred_at: '14:00', data: { booking_id: 'B-ARRIVAL' } });
+  const room = state.rooms.get('203')!;
+  assert.equal(room.occupied, false);
+  assert.equal(validateAssignAction({ booking: state.bookings.get('B-ARRIVAL'), room, rooms: Array.from(state.rooms.values()), bookings: Array.from(state.bookings.values()) }).valid, true);
+});
+
+test('TEST 33: Nested booking changes update type and accessibility before arrival', () => {
+  const state = makeLiveReadyState('14:00');
+  state.applyBookingsReport({ hotel_time: '14:00', bookings: [{ booking_id: 'B-NESTED', status: 'confirmed', room_type: 'single', step_free: false }] });
+  state.applyEvent({ event_id: 101, type: 'booking.changed', occurred_at: '14:01', data: { booking_id: 'B-NESTED', changes: { room_type: { old: 'single', new: 'double' }, comment: 'My father uses a wheelchair.' } } });
+  state.applyEvent({ event_id: 102, type: 'guest.arrived', occurred_at: '14:02', data: { booking_id: 'B-NESTED' } });
+  const b = state.bookings.get('B-NESTED')!;
+  assert.equal(b.requestedRoomType, 'double');
+  assert.equal(b.stepFree, true);
+  assert.equal(validateAssignAction({ booking: b, room: state.rooms.get('204'), rooms: Array.from(state.rooms.values()), bookings: Array.from(state.bookings.values()) }).valid, false);
+  assert.equal(validateAssignAction({ booking: b, room: state.rooms.get('103'), rooms: Array.from(state.rooms.values()), bookings: Array.from(state.bookings.values()) }).valid, true);
+});
+
+test('TEST 34: Replay of old arrival events must not rewind hotel clock or keep expired guests in matching', () => {
+  const state = makeLiveReadyState('19:00');
+  state.applyEvent({ event_id: 103, type: 'guest.arrived', occurred_at: '17:00', data: { booking_id: 'B-OLD', room_type: 'double' } });
+  assert.equal(state.hotelTime, '19:00');
+  assert.equal(state.bookings.get('B-OLD')?.waitDeadline, '17:30');
+  assert.equal(state.getWaitingQueue().length, 0);
+  state.applyEvent({ event_id: 104, type: 'guest.arrived', occurred_at: '19:00', data: { booking_id: 'B-NOW', room_type: 'double' } });
+  assert.deepEqual(state.getWaitingQueue().map(b => b.bookingId), ['B-NOW']);
+});
+
+test('TEST 35: Later event-page failure delivers earlier page without losing its arrivals', async () => {
+  const sync = new EventSyncEngine();
+  let attempts = 0;
+  const api = {
+    async getEvents(after: string | number) {
+      attempts += 1;
+      if (attempts === 1) return { events: [{ event_id: 'E-A', type: 'guest.arrived', data: { booking_id: 'B-A' } }], next: 1, has_more: true };
+      if (attempts === 2) throw new Error('Transient page failure');
+      assert.equal(after, 1);
+      return { events: [{ event_id: 'E-B', type: 'guest.arrived', data: { booking_id: 'B-B' } }], next: 2, has_more: false };
+    },
+  } as unknown as HotelApiClient;
+  const first = await sync.pollNewEvents(api);
+  assert.equal(first.newEvents[0]?.event_id, 'E-A');
+  assert.ok(first.partialError);
+  const second = await sync.pollNewEvents(api);
+  assert.equal(second.newEvents[0]?.event_id, 'E-B');
+  assert.equal(sync.getCursor(), 2);
+});
+
+test('TEST 36: Stale assigned room does not suppress a new authoritative arrival', () => {
+  const state = makeLiveReadyState('14:00');
+  state.applyBookingsReport({ hotel_time: '14:00', bookings: [{ booking_id: 'B-STALE-ROOM', room_type: 'double', status: 'checked_in', room: '203' }] });
+  state.applyEvent({ event_id: 105, type: 'guest.arrived', occurred_at: '14:00', data: { booking_id: 'B-STALE-ROOM' } });
+  assert.deepEqual(state.getWaitingQueue().map(b => b.bookingId), ['B-STALE-ROOM']);
+  assert.equal(state.bookings.get('B-STALE-ROOM')?.assignedRoom, undefined);
+});

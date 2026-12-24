@@ -119,7 +119,7 @@ export function validateAssignAction(params: {
   if (!room) {
     return { valid: false, reason: 'Target room does not exist in current hotel inventory.' };
   }
-  if (booking.status === 'cancelled' || booking.status === 'checked_out' || booking.status === 'left') {
+  if (booking.status === 'cancelled' || booking.status === 'checked_out' || booking.status === 'left' || booking.status === 'no_show') {
     return { valid: false, reason: `Booking ${booking.bookingId} is ${booking.status} and cannot be assigned.` };
   }
   if (booking.roomTypeKnown === false) {
@@ -149,7 +149,9 @@ export function validateAssignAction(params: {
       b.status !== 'checked_out' &&
       b.status !== 'left',
   );
-  if (otherBookingHoldsRoom) {
+  // A stale hourly booking report is not proof of a reservation when /rooms
+  // verifies vacancy. A successful local assignment also marks physical occupancy.
+  if (otherBookingHoldsRoom && !room.hasLiveData) {
     return { valid: false, reason: `Room ${room.room} is already reserved/assigned to another active booking.` };
   }
   if (room.status === 'unknown') {

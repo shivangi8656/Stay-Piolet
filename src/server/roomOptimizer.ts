@@ -154,8 +154,8 @@ export function scoreBookingRoomMatch(
 
 /**
  * Collective weighted batch optimizer across all waiting guests and eligible rooms.
- * Uses exact maximum-weight bipartite matching (branch-and-bound)
- * guaranteeing optimality for 20 rooms without greedy FCFS mistakes!
+ * Uses maximum-cardinality minimum-cost flow over every eligible room.
+ * Among maximum-cardinality matchings, maximizes urgency and preference score.
  */
 export function optimizeCollectiveAllocations(params: {
   waitingGuests: BookingInfo[];
@@ -223,69 +223,74 @@ export function optimizeCollectiveAllocations(params: {
     return list;
   });
 
-  let bestTotal = -Infinity;
-  let bestAssignment: Array<RoomMatchCandidate | null> = new Array(sortedGuests.length).fill(null);
-
-  if (sortedGuests.length <= 10) {
-    const current: Array<RoomMatchCandidate | null> = new Array(sortedGuests.length).fill(null);
-    const usedRooms = new Set<string>();
-
-    // Upper bound suffix sums for fast pruning
-    const maxPerGuest = sortedGuests.map((g, i) => {
-      const top = candidatesByGuest[i][0]?.score ?? 0;
-      return (guestUrgency.get(g.bookingId) ?? 0) + Math.max(0, top);
-    });
-    const suffixMax = new Array(sortedGuests.length + 1).fill(0);
-    for (let i = sortedGuests.length - 1; i >= 0; i -= 1) {
-      suffixMax[i] = suffixMax[i + 1] + maxPerGuest[i];
-    }
-
-    let nodesVisited = 0;
-    const MAX_NODES = 60_000;
-
-    const dfs = (idx: number, accScore: number) => {
-      nodesVisited += 1;
-      if (idx === sortedGuests.length) {
-        if (accScore > bestTotal) {
-          bestTotal = accScore;
-          bestAssignment = [...current];
+  // Unit-capacity network: source -> guest -> eligible room -> sink.
+  // Shortest augmenting paths include residual (reverse) edges, so later guests
+  // can displace earlier tentative matches without moving any real occupant.
+  // Unlike the old top-eight DFS, every eligible room is considered.
+  type Edge = { to: number; reverse: number; capacity: number; cost: number };
+  const source = 0;
+  const guestStart = 1;
+  const roomStart = guestStart + sortedGuests.length;
+  const sink = roomStart + availableRooms.length;
+  const graph: Edge[][] = Array.from({ length: sink + 1 }, () => []);
+  const addEdge = (from: number, to: number, capacity: number, cost: number): Edge => {
+    const forward = { to, reverse: graph[to].length, capacity, cost };
+    graph[from].push(forward);
+    graph[to].push({ to: from, reverse: graph[from].length - 1, capacity: 0, cost: -cost });
+    return forward;
+  };
+  const roomIndices = new Map(availableRooms.map((room, i) => [room.room, roomStart + i]));
+  for (const node of roomIndices.values()) addEdge(node, sink, 1, 0);
+  const assignmentEdges: Array<Array<{ candidate: RoomMatchCandidate; edge: Edge }>> = [];
+  for (let i = 0; i < sortedGuests.length; i += 1) {
+    const guestNode = guestStart + i;
+    addEdge(source, guestNode, 1, 0);
+    assignmentEdges.push(candidatesByGuest[i].map((candidate) => ({
+      candidate,
+      edge: addEdge(
+        guestNode,
+        roomIndices.get(candidate.room)!,
+        1,
+        -((guestUrgency.get(sortedGuests[i].bookingId) ?? 0) + candidate.score),
+      ),
+    })));
+  }
+  // With only twenty rooms, at most twenty augmentations are possible.
+  for (let flow = 0; flow < availableRooms.length; flow += 1) {
+    const dist = new Array<number>(graph.length).fill(Infinity);
+    const previousNode = new Array<number>(graph.length).fill(-1);
+    const previousEdge = new Array<number>(graph.length).fill(-1);
+    dist[source] = 0;
+    // Bellman-Ford handles negative costs and the residual network.
+    for (let pass = 0; pass < graph.length - 1; pass += 1) {
+      let changed = false;
+      for (let from = 0; from < graph.length; from += 1) {
+        if (!Number.isFinite(dist[from])) continue;
+        for (let index = 0; index < graph[from].length; index += 1) {
+          const edge = graph[from][index];
+          if (edge.capacity <= 0) continue;
+          const next = dist[from] + edge.cost;
+          if (next < dist[edge.to]) {
+            dist[edge.to] = next;
+            previousNode[edge.to] = from;
+            previousEdge[edge.to] = index;
+            changed = true;
+          }
         }
-        return;
       }
-      if (accScore + suffixMax[idx] <= bestTotal || nodesVisited > MAX_NODES) {
-        return;
-      }
-
-      const g = sortedGuests[idx];
-      const uWeight = guestUrgency.get(g.bookingId) ?? 500;
-      const cands = candidatesByGuest[idx];
-
-      // Explore top eligible rooms (up to 8 best options per guest to stay instant)
-      const branchLimit = Math.min(cands.length, 8);
-      for (let c = 0; c < branchLimit; c += 1) {
-        const cand = cands[c];
-        if (usedRooms.has(cand.room)) continue;
-        usedRooms.add(cand.room);
-        current[idx] = cand;
-        dfs(idx + 1, accScore + uWeight + cand.score);
-        usedRooms.delete(cand.room);
-      }
-
-      // Also consider leaving guest unassigned in case reserving the room helps a higher-urgency/constrained guest
-      current[idx] = null;
-      dfs(idx + 1, accScore);
-    };
-
-    dfs(0, 0);
-  } else {
-    // Fallback for huge simultaneous waves: assign constrained guests first
-    const usedRooms = new Set<string>();
-    for (let i = 0; i < sortedGuests.length; i += 1) {
-      const pick = candidatesByGuest[i].find((c) => !usedRooms.has(c.room)) ?? null;
-      if (pick) usedRooms.add(pick.room);
-      bestAssignment[i] = pick;
+      if (!changed) break;
+    }
+    if (previousNode[sink] < 0) break;
+    for (let node = sink; node !== source; node = previousNode[node]) {
+      const from = previousNode[node];
+      const edge = graph[from][previousEdge[node]];
+      edge.capacity -= 1;
+      graph[node][edge.reverse].capacity += 1;
     }
   }
+  const bestAssignment = assignmentEdges.map((edges) =>
+    edges.find(({ edge }) => edge.capacity === 0)?.candidate ?? null,
+  );
 
   const decisions: RoomAllocationDecision[] = [];
   for (let i = 0; i < sortedGuests.length; i += 1) {
