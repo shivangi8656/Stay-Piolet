@@ -91,6 +91,9 @@ export function StatusStrip({ snapshot, busy, onSync, onToggleAutoStart, onToggl
             <span className="font-mono tabular-nums">Repair {summary.repairRooms}/1</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums">Events {snapshot.eventsProcessed}</span>
+            {snapshot.runtimeCommit && (
+              <span className="font-mono" title={snapshot.runtimeCommit}>Build {snapshot.runtimeCommit.slice(0, 8)}</span>
+            )}
           </div>
         </div>
 

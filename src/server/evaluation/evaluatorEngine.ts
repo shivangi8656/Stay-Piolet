@@ -96,7 +96,7 @@ function createFastEvalApiClient(mock: MockHotelServer, apiKey = 'eval-mock-key'
   // Delegate only transport calls inside the isolated eval harness
   realClient.getStatus = () => callFast('GET', '/status');
   realClient.getRooms = () => callFast('GET', '/rooms');
-  realClient.getBookings = () => callFast('GET', '/bookings');
+  realClient.getBookings = (_bounded, page) => callFast('GET', page === undefined ? '/bookings' : `/bookings?page=${page}`);
   realClient.getEvents = (after = 0) => callFast('GET', `/events?after=${encodeURIComponent(String(after))}`);
   realClient.assignRoom = async (bookingId: string, room: string) => ({
     data: await callFast('POST', '/assign', { booking_id: bookingId, room }),
@@ -1202,7 +1202,9 @@ async function runFullDaySimulations(mode: EvalMode): Promise<FullDayRunResult[]
   const results: FullDayRunResult[] = [];
 
   for (const spec of specs) {
-    const mock = new MockHotelServer({ startTime: '06:00', endTime: '22:00', staleBookingsIntervalMin: 60 });
+    const mock = new MockHotelServer({
+      startTime: '06:00', endTime: '22:00', staleBookingsIntervalMin: 60, bookingPageSize: 8,
+    });
     mock.seedBookings(spec.initialBookings);
     mock.scheduleEvents(spec.events);
     const ctrl = makeController(mock, mode);

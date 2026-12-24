@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig } from './src/server/config.ts';
 import { getDashboardAccess } from './src/server/operatorAccess.ts';
 import { reserveLocalHotelWriter } from './src/server/localWriterLock.ts';
+import { createPracticeEvidence, getRuntimeCommit } from './src/server/practiceEvidence.ts';
 import { StayPilotController } from './src/server/controllerEngine.ts';
 import { ALLOWED_TOPICS } from './src/shared/types.ts';
 import type { EvalCategoryId, EvalMode } from './src/shared/evalTypes.ts';
@@ -17,7 +18,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const config = loadConfig();
-const controller = new StayPilotController({ config, runLabel: 'staypilot-web' });
+const runtimeCommit = getRuntimeCommit();
+const controller = new StayPilotController({ config, runLabel: 'staypilot-web', runtimeCommit });
+const executionLog = controller.logger.getLogFilePath();
+if (process.env.STAYPILOT_CAPTURE_REPLAY === 'true' && executionLog) {
+  controller.api.observeResponses(createPracticeEvidence(executionLog, runtimeCommit));
+}
 
 const access = getDashboardAccess(config.port, controller.api.isConfigured);
 const app = express();
@@ -315,7 +321,7 @@ async function startServer() {
   }
 
   const server = app.listen(config.port, access.host, () => {
-    console.log(`StayPilot server running on http://localhost:${config.port}`);
+    console.log(`StayPilot server running on http://localhost:${config.port} (commit ${runtimeCommit})`);
     console.log(`Hotel API configured: ${controller.api.isConfigured ? 'yes' : 'no (set HOTEL_API_KEY in .env)'}`);
     console.log(`Rate limiter cap: ${controller.api.getHealthStats().currentRpsCap} req/s`);
     console.log(`Gemini hybrid intelligence: ${controller.gemini.isAvailable ? 'enabled' : 'fallback to deterministic rules'}`);
