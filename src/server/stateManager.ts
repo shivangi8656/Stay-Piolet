@@ -279,12 +279,18 @@ export class HotelStateManager {
     };
   }
 
+  /** Only /status can establish a new session; queued events and hourly reports may be older. */
+  advanceHotelTime(time: string | undefined): void {
+    if (!time) return;
+    const current = parseHotelTimeToMinutes(this.hotelTime);
+    const next = parseHotelTimeToMinutes(time);
+    if (next !== null && (current === null || next >= current)) this.hotelTime = time;
+  }
+
   applyRoomsResponse(raw: unknown): void {
     const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
     const time = extractHotelTime(raw);
-    if (time) {
-      this.hotelTime = time;
-    }
+    this.advanceHotelTime(time);
     const list = Array.isArray(raw)
       ? raw
       : Array.isArray(obj.rooms)
@@ -494,9 +500,7 @@ export class HotelStateManager {
   applyBookingsReport(raw: unknown): BookingInfo[] {
     const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
     const time = extractHotelTime(raw);
-    if (time) {
-      this.hotelTime = time;
-    }
+    this.advanceHotelTime(time);
     const list = Array.isArray(raw)
       ? raw
       : Array.isArray(obj.bookings)
@@ -524,8 +528,15 @@ export class HotelStateManager {
       const reportStepFree = pickBool(b, ['step_free', 'stepFree', 'accessible', 'needs_step_free']);
       const reportComment = pickStr(b, ['comment', 'comments', 'note', 'notes', 'special_request', 'special_requests', 'requests']);
       const arrivalTime = pickStr(b, ['arrival_time', 'arrivalTime', 'check_in_time', 'checkin_time', 'eta']) ?? existing?.arrivalTime;
-      const checkoutTime = pickStr(b, ['checkout_time', 'checkoutTime', 'check_out_time']) ?? existing?.checkoutTime;
-      const assignedRoom = pickStr(b, ['room', 'room_number', 'assigned_room', 'assignedRoom']);
+      const checkoutTime = pickStr(b, ['checkout_due', 'checkout_time', 'checkoutTime', 'check_out_time']) ?? existing?.checkoutTime;
+      const reportedRoom = pickStr(b, ['room', 'room_number', 'assigned_room', 'assignedRoom']);
+      const liveRoom = Array.from(this.rooms.values()).find((r) =>
+        r.hasLiveData && r.occupied && (r.occupiedBy === bookingId || r.currentBookingId === bookingId),
+      );
+      const reportedRoomState = reportedRoom ? this.rooms.get(reportedRoom) : undefined;
+      // The hourly booking report is not allowed to reserve or occupy a physically
+      // vacant room; only a live occupant or an as-yet unverified room can support it.
+      const assignedRoom = liveRoom?.room ?? (reportedRoomState?.hasLiveData ? undefined : reportedRoom);
       const rawStatus = pickStr(b, ['status', 'state']);
       const reportStatus = normalizeBookingStatus(rawStatus);
       const guests = pickNum(b, ['guests', 'party_size', 'adults', 'num_guests']) ?? existing?.guests;
@@ -574,11 +585,13 @@ export class HotelStateManager {
       const effectiveMinRoomType = maxRoomType(requestedRoomType, prefs.mandatory.minRoomType);
 
       const finalStatus: BookingStatus =
-        existing && (existing.status === 'cancelled' || existing.status === 'checked_out')
+        existing && ['cancelled', 'checked_out', 'left', 'no_show'].includes(existing.status)
           ? existing.status
-          : assignedRoom && reportStatus === 'confirmed'
+          : liveRoom
             ? 'checked_in'
-            : reportStatus;
+            : assignedRoom && reportStatus === 'confirmed'
+              ? 'checked_in'
+              : reportStatus;
 
       const arrivedAt = existing?.arrivedAt ?? (finalStatus === 'arrived' ? this.hotelTime : undefined);
       const waitDeadline =
@@ -599,7 +612,7 @@ export class HotelStateManager {
         waitDeadline,
         checkoutTime,
         checkedOutAt: existing?.checkedOutAt,
-        assignedRoom: assignedRoom ?? existing?.assignedRoom,
+        assignedRoom: assignedRoom ?? (existing?.assignedRoom && !this.rooms.get(existing.assignedRoom)?.hasLiveData ? existing.assignedRoom : undefined),
         status: finalStatus,
         comment,
         preferences: prefs,
@@ -610,16 +623,7 @@ export class HotelStateManager {
       this.bookings.set(bookingId, updated);
       reportUpdated.push(updated);
 
-      if (updated.assignedRoom && updated.status === 'checked_in') {
-        const room = this.rooms.get(updated.assignedRoom);
-        if (room) {
-          room.occupied = true;
-          room.occupiedBy = updated.bookingId;
-          room.currentBookingId = updated.bookingId;
-          room.currentGuestName = updated.guestName;
-          room.status = deriveRoomStatus(room);
-        }
-      }
+      // Never synthesize room occupancy from an hourly report. /rooms is authoritative.
     }
 
     return reportUpdated;
@@ -638,9 +642,7 @@ export class HotelStateManager {
     this.eventSeq += 1;
     const type = String(evt.type || evt.event_type || '').trim();
     const evtTime = pickStr(evt, ['occurred_at', 'hotel_time', 'time', 'timestamp']) ?? this.hotelTime;
-    if (evtTime && evtTime !== '--:--') {
-      this.hotelTime = evtTime;
-    }
+    this.advanceHotelTime(evtTime);
 
     const basePayload = (evt.data && typeof evt.data === 'object'
       ? evt.data
@@ -652,7 +654,24 @@ export class HotelStateManager {
       basePayload.booking && typeof basePayload.booking === 'object'
         ? (basePayload.booking as Record<string, unknown>)
         : undefined;
-    const payload = nestedBooking ? { ...basePayload, ...nestedBooking } : basePayload;
+    const payload = nestedBooking ? { ...basePayload, ...nestedBooking } : { ...basePayload };
+    // A booking.changed event may wrap changed fields in a changes/changed object.
+    // Preserve top-level booking_id and accept explicit new values, never old values.
+    if (type === 'booking.changed') {
+      const changes = payload.changes ?? payload.changed ?? payload.updated_fields;
+      if (changes && typeof changes === 'object' && !Array.isArray(changes)) {
+        for (const [key, value] of Object.entries(changes as Record<string, unknown>)) {
+          if (value && typeof value === 'object' && !Array.isArray(value)) {
+            const field = value as Record<string, unknown>;
+            if ('new' in field) payload[key] = field.new;
+            else if ('new_value' in field) payload[key] = field.new_value;
+            else if ('to' in field) payload[key] = field.to;
+          } else {
+            payload[key] = value;
+          }
+        }
+      }
+    }
 
     switch (type) {
       case 'booking.created':
@@ -675,7 +694,7 @@ export class HotelStateManager {
         const stepFree = pickBool(payload, ['step_free', 'stepFree', 'accessible', 'needs_step_free']) ?? existing?.stepFree ?? false;
         const comment = pickStr(payload, ['comment', 'comments', 'note', 'notes', 'special_request', 'special_requests', 'requests']) ?? existing?.comment ?? '';
         const arrivalTime = pickStr(payload, ['arrival_time', 'arrivalTime', 'check_in_time', 'eta']) ?? existing?.arrivalTime;
-        const checkoutTime = pickStr(payload, ['checkout_time', 'checkoutTime', 'check_out_time']) ?? existing?.checkoutTime;
+        const checkoutTime = pickStr(payload, ['checkout_due', 'checkout_time', 'checkoutTime', 'check_out_time']) ?? existing?.checkoutTime;
         const assignedRoom = pickStr(payload, ['room', 'room_number', 'assigned_room']) ?? existing?.assignedRoom;
         const guests = pickNum(payload, ['guests', 'party_size', 'adults']) ?? existing?.guests;
 
@@ -770,6 +789,9 @@ export class HotelStateManager {
         const bookingId = pickStr(payload, ['booking_id', 'bookingId', 'id', 'code']);
         if (!bookingId) return { summary: 'guest.arrived missing booking_id' };
         const existing = this.bookings.get(bookingId);
+        if (existing && ['cancelled', 'checked_out', 'left', 'no_show'].includes(existing.status)) {
+          return { summary: `guest.arrived: ignored replay for terminal booking ${bookingId}` };
+        }
         const eventGuestName = pickStr(payload, ['guest_name', 'guestName', 'full_name', 'guest', 'name']);
         const guestName = eventGuestName ?? existing?.guestName ?? `Guest ${bookingId}`;
         const roomTypeRaw = pickStr(payload, ['room_type', 'roomType', 'requested_room_type', 'type', 'category', 'size', 'room_size']);
@@ -783,9 +805,17 @@ export class HotelStateManager {
             ? existing.preferences
             : parsePreferencesDeterministic(comment, stepFree, roomTypeKnown ? requestedRoomType : undefined);
         const effectiveMinRoomType = maxRoomType(requestedRoomType, prefs.mandatory.minRoomType);
-        const arrivedAt = existing?.arrivedAt ?? evtTime;
+        const previousArrival = existing?.arrivedAt;
+        const arrivedAt = previousArrival && (diffHotelMinutes(previousArrival, evtTime) ?? 0) >= 0 ? previousArrival : evtTime;
         const waitDeadline = addHotelMinutes(arrivedAt, HOTEL_CONSTANTS.GUEST_WAIT_DEADLINE_MIN);
-        const assignedRoom = pickStr(payload, ['room', 'room_number']) ?? existing?.assignedRoom;
+        // An old hourly report might name a room that has since become vacant.
+        // Only actual current occupancy or an unverified assignment is evidence.
+        const linkedRoom = Array.from(this.rooms.values()).find((r) =>
+          r.hasLiveData && r.occupied && (r.occupiedBy === bookingId || r.currentBookingId === bookingId),
+        );
+        const previousRoom = pickStr(payload, ['room', 'room_number']) ?? existing?.assignedRoom;
+        const previousRoomState = previousRoom ? this.rooms.get(previousRoom) : undefined;
+        const assignedRoom = linkedRoom?.room ?? (previousRoomState?.hasLiveData ? undefined : previousRoom);
 
         const updated: BookingInfo = {
           bookingId,
@@ -1277,7 +1307,8 @@ export class HotelStateManager {
 
   getWaitingQueue(): BookingInfo[] {
     return Array.from(this.bookings.values())
-      .filter((b) => b.status === 'arrived' && !b.assignedRoom)
+      .filter((b) => b.status === 'arrived' && !b.assignedRoom &&
+        (diffHotelMinutes(this.hotelTime, b.waitDeadline) ?? 1) >= 0)
       .sort((a, b) => {
         const am = parseHotelTimeToMinutes(a.waitDeadline) ?? Infinity;
         const bm = parseHotelTimeToMinutes(b.waitDeadline) ?? Infinity;

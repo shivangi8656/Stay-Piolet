@@ -593,7 +593,10 @@ export class StayPilotController {
         this.lastFreshRoomsCheckWallMs = nowWall;
       }
 
-      if (forceAll || nowWall - this.lastBookingsSyncWallMs >= 20_000) {
+      const unresolvedWaiting = this.state.getWaitingQueue().some((b) => !b.roomTypeKnown);
+      // A whole 30-hotel-minute waiting window is only ~22.5 real seconds in practice.
+      // Bound extra booking refreshes, but don't wait twenty seconds when arrivals lack data.
+      if (forceAll || nowWall - this.lastBookingsSyncWallMs >= (unresolvedWaiting ? 3_000 : 20_000)) {
         const bookingsRaw = await this.api.getBookings();
         this.state.applyBookingsReport(bookingsRaw);
         this.lastBookingsSyncWallMs = nowWall;
@@ -614,7 +617,8 @@ export class StayPilotController {
   }
 
   private async pollEventsAndEnrich(): Promise<void> {
-    const { newEvents, duplicates } = await this.eventSync.pollNewEvents(this.api);
+    const { newEvents, duplicates, partialError, partialFailure } = await this.eventSync.pollNewEvents(this.api);
+    if (partialError) this.logger.log({ hotelTime: this.state.hotelTime, category: 'api_error', action: 'Partial event page recovery', source: 'system', status: 'warning', reason: partialError });
     this.lastEventPollAt = new Date().toISOString();
 
     if (duplicates > 0) {
@@ -663,6 +667,10 @@ export class StayPilotController {
       } catch {
         // Retry next cooldown window; validateAssignAction will guard unknown room_type!
       }
+    }
+
+    if (partialFailure instanceof HotelApiError && ['day_finished', 'no_active_day', 'auth_failed'].includes(partialFailure.connectionState)) {
+      throw partialFailure;
     }
 
     // Plan notices immediately with deterministic plan FIRST (so rooms lock instantly even if Gemini is slow!)
@@ -764,7 +772,7 @@ export class StayPilotController {
         b.roomTypeKnown ? b.requestedRoomType : undefined,
       );
       const current = this.state.bookings.get(b.bookingId);
-      if (current) {
+      if (current && current.comment === b.comment && current.requestedRoomType === b.requestedRoomType && current.stepFree === b.stepFree) {
         current.preferences = parsed;
         this.state.recomputeBookingRequirements(current);
         this.emit();
@@ -1074,11 +1082,14 @@ export class StayPilotController {
     this.lastRecommendedAllocations = decisions;
 
     for (const decision of decisions) {
-      await this.performAssign(decision.bookingId, decision.room, decision.reason, 'rule', false);
+      const result = await this.performAssign(decision.bookingId, decision.room, decision.reason, 'rule', false);
+      if (!result.ok) {
+        this.logger.log({ hotelTime: this.state.hotelTime, category: 'assign', action: `Assignment not completed: ${decision.bookingId} -> ${decision.room}`, source: 'rule', status: 'warning', reason: result.message });
+      }
     }
 
     // Log structured blocker diagnostics for any arrived guest still waiting unassigned
-    const assignedIds = new Set(decisions.map((d) => d.bookingId));
+    const assignedIds = new Set(waiting.filter((b) => this.state.bookings.get(b.bookingId)?.assignedRoom).map((b) => b.bookingId));
     const allRooms = Array.from(this.state.rooms.values());
     for (const b of waiting) {
       if (b.assignedRoom || assignedIds.has(b.bookingId)) {
@@ -1195,6 +1206,9 @@ export class StayPilotController {
       }
 
       const booking = this.state.bookings.get(bookingId);
+      if (!allowRelocation && booking?.status === 'arrived' && (diffHotelMinutes(this.state.hotelTime, booking.waitDeadline) ?? 1) < 0) {
+        return { ok: false, message: 'Guest waiting deadline has elapsed; assignment is no longer eligible.' };
+      }
       if (booking) {
         this.state.recomputeBookingRequirements(booking);
       }
