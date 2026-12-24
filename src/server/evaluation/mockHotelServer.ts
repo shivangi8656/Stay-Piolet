@@ -124,6 +124,7 @@ export interface MockHotelOptions {
   startTime?: string;
   endTime?: string;
   staleBookingsIntervalMin?: number;
+  bookingPageSize?: number;
   enforceRateLimit?: boolean;
   injectHttpErrors?: {
     onEndpoint?: Record<string, { status: number; message: string; remaining: number }>;
@@ -179,6 +180,7 @@ export class MockHotelServer {
 
   private staleBookingsSnapshot: Array<Record<string, unknown>> = [];
   private lastSnapshotAtMin = -999;
+  private readonly bookingPageSize?: number;
   private eventSeq = 0;
   private scheduled: ScheduledSimEvent[] = [];
 
@@ -196,6 +198,7 @@ export class MockHotelServer {
     this.hotelTime = opts?.startTime ?? '06:00';
     this.endTime = opts?.endTime ?? '22:00';
     this.staleBookingsIntervalMin = opts?.staleBookingsIntervalMin ?? 60;
+    this.bookingPageSize = opts?.bookingPageSize;
     this.enforceRateLimit = opts?.enforceRateLimit ?? false;
     this.injectHttpErrors = opts?.injectHttpErrors;
     this.rooms = canonicalRooms();
@@ -656,6 +659,18 @@ export class MockHotelServer {
       }
 
       if (method === 'GET' && path === '/bookings') {
+        if (this.bookingPageSize) {
+          const size = this.bookingPageSize;
+          const page = Number(parsed.searchParams.get('page') ?? 1);
+          const pages = Math.max(1, Math.ceil(this.staleBookingsSnapshot.length / size));
+          if (!Number.isInteger(page) || page < 1 || page > pages) {
+            return makeJsonResponse({ error: 'Invalid booking report page.' }, 400);
+          }
+          return makeJsonResponse({
+            hotel_time: this.hotelTime, report_time: this.lastSnapshotAtMin, page, pages,
+            bookings: this.staleBookingsSnapshot.slice((page - 1) * size, page * size),
+          });
+        }
         return makeJsonResponse({
           hotel_time: this.hotelTime,
           bookings: this.staleBookingsSnapshot,

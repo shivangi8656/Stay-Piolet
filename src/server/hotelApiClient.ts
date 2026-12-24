@@ -7,6 +7,7 @@ import {
   type MessageTopic,
 } from '../shared/types.ts';
 import { sanitizeErrorMessage, type ServerConfig } from './config.ts';
+import type { HotelObservation } from './practiceEvidence.ts';
 
 function extractReadableError(rawText: string, statusText: string, secrets: string[]): string {
   const trimmed = rawText.trim();
@@ -194,6 +195,7 @@ export class HotelApiClient {
   private readonly maxRetries: number;
   private readonly limiter: SharedRateLimiter;
   private readonly fetchFn: FetchLike;
+  private observer?: (observation: HotelObservation) => void;
   private readonly geminiConfigured: boolean;
 
   private totalRequests = 0;
@@ -234,6 +236,10 @@ export class HotelApiClient {
       timeoutMs: config.requestTimeoutMs,
       fetchFn,
     });
+  }
+
+  observeResponses(observer: (observation: HotelObservation) => void): void {
+    this.observer = observer;
   }
 
   get isConfigured(): boolean {
@@ -294,8 +300,9 @@ export class HotelApiClient {
     return this.request('GET', '/rooms');
   }
 
-  async getBookings(bounded = false): Promise<unknown> {
-    return this.request('GET', '/bookings', undefined, bounded
+  async getBookings(bounded = false, page?: number): Promise<unknown> {
+    const endpoint = page === undefined ? '/bookings' : `/bookings?page=${page}`;
+    return this.request('GET', endpoint, undefined, bounded
       ? { maxAttempts: 1, timeoutMs: Math.min(this.timeoutMs, 2_500) }
       : undefined);
   }
@@ -412,6 +419,19 @@ export class HotelApiClient {
 
             const text = await response.text();
             this.lastStatusCode = response.status;
+            let decoded: unknown = {};
+            if (text.trim()) {
+              try {
+                decoded = JSON.parse(text);
+              } catch {
+                decoded = { rawText: text };
+              }
+            }
+            try {
+              this.observer?.({ method, endpoint, status: response.status, latencyMs: latency, request: body, response: decoded });
+            } catch {
+              // Recording a trace cannot change the outcome of a hotel request.
+            }
             if (!response.ok) {
               const readable = extractReadableError(text, response.statusText, [this.apiKey]);
               const connState = classifyConnectionError(response.status, readable, method);
@@ -446,14 +466,14 @@ export class HotelApiClient {
               message: 'OK',
             });
 
-            if (!text.trim()) return {};
-            try {
-              return JSON.parse(text) as unknown;
-            } catch {
-              return { rawText: text };
-            }
+            return decoded;
           } catch (err) {
             if (err instanceof HotelApiError) throw err;
+            try {
+              this.observer?.({ method, endpoint, status: 0, latencyMs: Date.now() - started, request: body, response: undefined });
+            } catch {
+              // Recording a trace cannot change the outcome of a hotel request.
+            }
             const isAbort = err instanceof Error && (err.name === 'AbortError' || /abort|timeout/i.test(err.message));
             const clean = sanitizeErrorMessage(err, [this.apiKey]);
             this.recordDiagnostic(`${method} ${endpoint}`, {

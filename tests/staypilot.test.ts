@@ -1684,3 +1684,113 @@ test('sparse arrivals resolve from delayed wrapped reports and receive rooms in 
   assert.match(assignments.get('arrival-c') ?? '', /^[34]05$/);
   assert.match(assignments.get('arrival-f') ?? '', /^[12]05$/);
 });
+
+
+test('practice evidence captures sparse event and booking response shapes without credentials or guest text', async (t) => {
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { createPracticeEvidence } = await import('../src/server/practiceEvidence.ts');
+  const dir = await mkdtemp(join(tmpdir(), 'staypilot-replay-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const api = new HotelApiClient({
+    baseUrl: 'https://example.test/api/hotel/v1', apiKey: 'test-only-private-value',
+    fetchFn: async (url) => makeJsonResponse(url.includes('/events') ? {
+      events: [{ event_id: 1, type: 'guest.arrived', data: { booking_id: 'B101' } }], next: 1,
+    } : {
+      bookings: [{ booking_id: 'B201', guest: 'Private Guest', room_type: 'double',
+        comment: 'Private instructions: floor 3 or higher.', api_key: 'test-only-private-value' }],
+    }),
+  });
+  api.observeResponses(createPracticeEvidence(join(dir, 'run.jsonl'), 'a'.repeat(40)));
+  await api.getEvents(0);
+  await api.getBookings();
+  let trace = '';
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    trace = await readFile(join(dir, 'run-replay.jsonl'), 'utf8').catch(() => '');
+    if (trace.trim().split('\n').length === 3) break;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const records = trace.trim().split('\n').map((line) => JSON.parse(line));
+  assert.equal(records.length, 3);
+  assert.doesNotMatch(trace, /Private Guest|Private instructions|test-only-private-value/);
+  assert.equal(records.find((record) => record.endpoint === '/events').response.events[0].data.booking_id, 'B101');
+  const row = records.find((record) => record.endpoint === '/bookings').response.bookings[0];
+  assert.equal(row.room_type, 'double');
+  assert.deepEqual(row.commentConstraints.excludedFloors, [1, 2]);
+});
+
+
+test('production-shaped hourly report pagination resolves six sparse arrivals through the real controller', { timeout: 30_000 }, async () => {
+  // First page shape and booking IDs come from the captured session.
+  // Later pages and room availability are synthetic; they model a feasible day.
+  const firstIds = ['B6479', 'B6485', 'B6493', 'B6494', 'B6499', 'B6501', 'B6507', 'B6514'];
+  const arrivals = [
+    { booking_id: 'B6553', room_type: 'single', time: '15:05' },
+    { booking_id: 'B6539', room_type: 'double', time: '16:50' },
+    { booking_id: 'B6537', room_type: 'double', time: '16:52' },
+    { booking_id: 'B6573', room_type: 'family', time: '17:02' },
+    { booking_id: 'B6556', room_type: 'single', time: '17:09' },
+    { booking_id: 'B6593', room_type: 'family', time: '18:37' },
+  ];
+  const requests: number[] = [];
+  const assigned = new Map<string, string>();
+  const events: import('../src/shared/types.ts').RawHotelEvent[] = [];
+  let hotelTime = '14:55';
+  let transient = true;
+  const controller = new StayPilotController({
+    persistLogs: false, rulesOnly: true, gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1', apiKey: 'test-key', rps: 4, maxRetries: 0,
+      fetchFn: async (url, init) => {
+        const target = new URL(url);
+        if (target.pathname.endsWith('/status')) return makeJsonResponse({ hotel_time: hotelTime, running: true });
+        if (target.pathname.endsWith('/rooms')) {
+          const occupants = new Map(Array.from(assigned, ([booking, room]) => [room, booking]));
+          return makeJsonResponse({ hotel_time: hotelTime, rooms: allRoomCodes().map((room) => ({
+            room, occupied_by: occupants.get(room) ?? null, clean: true, cleaner_inside: false,
+          })) });
+        }
+        if (target.pathname.endsWith('/bookings')) {
+          const page = Number(target.searchParams.get('page') ?? 1);
+          requests.push(page);
+          if (page === 2 && transient) {
+            transient = false;
+            return makeJsonResponse({ error: 'Temporary report outage' }, 503);
+          }
+          const bookings = page === 1 ? firstIds.map((booking_id) => ({ booking_id, room_type: 'single' }))
+            : arrivals.slice((page - 2) * 3, (page - 1) * 3);
+          return makeJsonResponse({ report_time: '14:00', page, pages: 3, bookings, hotel_time: hotelTime });
+        }
+        if (target.pathname.endsWith('/events')) {
+          return makeJsonResponse({ events: events.slice(Number(target.searchParams.get('after'))), next: events.length, has_more: false });
+        }
+        if (target.pathname.endsWith('/assign') && init?.method === 'POST') {
+          const { booking_id, room } = JSON.parse(String(init.body));
+          const guest = arrivals.find((arrival) => arrival.booking_id === booking_id);
+          assert.ok(guest);
+          assert.ok(!assigned.has(booking_id) && !Array.from(assigned.values()).includes(room));
+          const capacity = /5$/.test(room) ? 3 : /[34]$/.test(room) ? 2 : 1;
+          assert.ok(capacity >= ({ single: 1, double: 2, family: 3 }[guest.room_type] ?? Infinity));
+          assigned.set(booking_id, room);
+          return makeJsonResponse({ ok: true });
+        }
+        assert.fail(`Unexpected fixture request: ${target.pathname}`);
+      },
+    }),
+  });
+
+  await controller.syncOnce();
+  await controller.syncOnce();
+  for (const arrival of arrivals) {
+    hotelTime = arrival.time;
+    events.push({
+      event_id: events.length + 1, type: 'guest.arrived', hotel_time: arrival.time,
+      data: { booking_id: arrival.booking_id },
+    });
+    await controller.executeCycle();
+  }
+  assert.equal(assigned.size, 6, `Assigned ${assigned.size}/6. Booking report pages requested: ${requests.join(', ')}`);
+  assert.deepEqual(requests.filter((page) => page > 1), [2, 2, 3], 'Retry the missing page without reloading completed pages');
+});

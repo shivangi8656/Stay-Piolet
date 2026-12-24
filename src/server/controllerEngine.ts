@@ -31,6 +31,16 @@ import { analyzeNoticeDeterministic, analyzeNoticeHybrid, evaluateNoticeRoomObje
 
 export type SnapshotListener = (snapshot: HotelSnapshot) => void;
 
+function bookingReportPosition(raw: unknown) {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const report = raw as Record<string, unknown>;
+  const { page, pages, report_time: time } = report;
+  const index = typeof page === 'number' || typeof page === 'string' && /^\d+$/.test(page) ? Number(page) : NaN;
+  const count = typeof pages === 'number' || typeof pages === 'string' && /^\d+$/.test(pages) ? Number(pages) : NaN;
+  if (!Number.isSafeInteger(index) || index < 0 || !Number.isSafeInteger(count) || count < 1) return undefined;
+  return { index, count, time: typeof time === 'string' || typeof time === 'number' ? time : undefined };
+}
+
 export interface ManualActionResult {
   ok: boolean;
   message: string;
@@ -44,6 +54,7 @@ export interface ManualActionResult {
  */
 export class StayPilotController {
   private readonly config: ServerConfig;
+  private readonly runtimeCommit?: string;
   readonly api: HotelApiClient;
   readonly gemini: GeminiService;
   readonly eventSync: EventSyncEngine;
@@ -74,6 +85,7 @@ export class StayPilotController {
   private lastFreshRoomsCheckWallMs = 0;
   private lastBookingsRefreshAttemptWallMs = 0;
   private bookingsRefreshInFlight: Promise<void> | null = null;
+  private bookingReportProgress?: { first: number; next: number; last: number; time: string | number | undefined };
   private readonly uncertainAssignments = new Map<string, { room: string; lastAttemptAt: number; attempts: number }>();
   private roomsRefreshInFlight: Promise<void> | null = null;
   private readonly lastWaitingBlockerLogged = new Map<string, string>();
@@ -89,8 +101,10 @@ export class StayPilotController {
     persistLogs?: boolean;
     rulesOnly?: boolean;
     runLabel?: string;
+    runtimeCommit?: string;
   }) {
     this.config = opts?.config ?? loadConfig();
+    this.runtimeCommit = opts?.runtimeCommit;
     this.api = opts?.api ?? HotelApiClient.fromConfig(this.config);
     this.gemini = opts?.gemini ?? new GeminiService(this.config.geminiApiKey, this.config.geminiTimeoutMs);
     this.eventSync = new EventSyncEngine();
@@ -249,6 +263,10 @@ export class StayPilotController {
   private async syncReadOnly(monitorOnly: boolean): Promise<ManualActionResult> {
     try {
       if (await this.observeHotelDay()) {
+        if (monitorOnly && this.dayHydrated && this.hasPendingBookingPages() &&
+          Date.now() - this.lastBookingsRefreshAttemptWallMs >= 2_000) {
+          await this.refreshBookings();
+        }
         if (!monitorOnly || !this.dayHydrated) {
           await this.refreshHotelReports(true);
           await this.pollEventsAndEnrich();
@@ -338,6 +356,7 @@ export class StayPilotController {
     this.eventSync.reset();
     this.state.reset();
     this.lastBookingsRefreshAttemptWallMs = 0;
+    this.bookingReportProgress = undefined;
     this.lastRoomsSyncWallMs = 0;
     this.lastRoomsSyncHotelTime = '--:--';
     this.lastEventPollAt = undefined;
@@ -574,10 +593,15 @@ export class StayPilotController {
     }
 
     const unresolvedWaiting = this.state.getWaitingQueue().some((booking) => !booking.roomTypeKnown);
-    const refreshInterval = unresolvedWaiting ? 2_000 : 20_000;
+    const refreshInterval = unresolvedWaiting || this.hasPendingBookingPages() ? 2_000 : 20_000;
     if (forceAll || nowWall - this.lastBookingsRefreshAttemptWallMs >= refreshInterval) {
       await this.refreshBookings();
     }
+  }
+
+  private hasPendingBookingPages(): boolean {
+    const progress = this.bookingReportProgress;
+    return Boolean(progress && progress.next <= progress.last);
   }
 
   private refreshBookings(): Promise<void> {
@@ -592,6 +616,38 @@ export class StayPilotController {
         this.state.applyBookingsReport(raw);
         this.lastReportSyncAt = new Date().toISOString();
         this.api.recordReconciliation();
+
+        const position = bookingReportPosition(raw);
+        if (position && position.index <= 1) {
+          const last = position.index + position.count - 1;
+          let progress = this.bookingReportProgress;
+          if (!progress || progress.first !== position.index || progress.last !== last ||
+            progress.time !== position.time || (position.time === undefined && progress.next > last)) {
+            progress = { first: position.index, next: position.index + 1, last, time: position.time };
+            this.bookingReportProgress = progress;
+          }
+
+          // Yield between small batches so a large report cannot monopolize the shared API limiter.
+          const budget = Date.now() + 2_500;
+          for (let offset = 0; offset < 3 && progress.next <= last && Date.now() < budget; offset += 1) {
+            const page = await this.api.getBookings(true, progress.next);
+            if (revision !== this.sessionRevision) return;
+            const next = bookingReportPosition(page);
+            if (!next || next.index !== progress.next || next.count !== position.count || next.time !== position.time) {
+              this.logger.log({
+                hotelTime: this.state.hotelTime, category: 'reconcile', action: 'Booking report page mismatch',
+                source: 'system', status: 'warning', reason: `Expected booking report page ${progress.next} from the same snapshot.`,
+                endpoint: 'GET /bookings',
+              });
+              break;
+            }
+            this.state.applyBookingsReport(page);
+            this.api.recordReconciliation();
+            progress.next += 1;
+          }
+        } else {
+          this.bookingReportProgress = undefined;
+        }
         const stillUnknown = unresolved.filter((id) => !this.state.bookings.get(id)?.roomTypeKnown);
         if (unresolved.length > 0) {
           this.logger.log({
@@ -2019,6 +2075,7 @@ export class StayPilotController {
 
     return {
       engineMode: this.engineMode,
+      runtimeCommit: this.runtimeCommit,
       autoStartArmed: this.autoStartArmed,
       rulesOnly: this.rulesOnly,
       hotelTime: this.state.hotelTime,
