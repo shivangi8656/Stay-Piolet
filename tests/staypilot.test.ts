@@ -943,16 +943,20 @@ test('TEST 21: syncOnce performs read-only GETs and distinguishes 409/401/429 st
 
   const res409 = await controller409.syncOnce();
   const snap409 = controller409.getSnapshot();
-  assert.equal(res409.ok, false);
+  assert.equal(res409.ok, true);
+  assert.equal(res409.message, 'Connected — Waiting for hotel day to start');
+  assert.equal(snap409.apiHealth.connected, true);
+  assert.equal(snap409.apiHealth.lastError, undefined);
+  assert.equal(snap409.apiHealth.failedRequests, 0);
   assert.equal(snap409.apiHealth.connectionState, 'no_active_day');
   assert.equal(snap409.apiHealth.currentRpsCap, 4);
   assert.equal(snap409.summary.cleanAvailableRooms, 0, 'Unfetched placeholder rooms must NOT count as Ready');
   assert.ok(snap409.rooms.every((r) => r.status === 'unknown' && r.hasLiveData === false));
   assert.ok(seenCalls.every((c) => c.method === 'GET'), 'Connectivity sync must never send POST requests');
-  assert.equal(snap409.apiHealth.endpointDiagnostics.length, 4);
+  assert.equal(snap409.apiHealth.endpointDiagnostics.length, 1);
   assert.deepEqual(
     seenCalls.map((c) => c.path),
-    ['/api/hotel/v1/status', '/api/hotel/v1/rooms', '/api/hotel/v1/bookings', '/api/hotel/v1/events?after=0'],
+    ['/api/hotel/v1/status'],
   );
 
   const authClient = new HotelApiClient({
@@ -1010,7 +1014,7 @@ test('TEST 22: HTTP 410 reports day_finished (not disconnected), stops cleanly, 
     }),
   });
 
-  // Initial sync sees 200 on /status (finished) and 410 on /rooms, /bookings, /events
+  // A finished status prevents polling the active-day endpoints.
   const syncRes = await controller.syncOnce();
   assert.equal(syncRes.ok, false);
   assert.equal(controller.getSnapshot().apiHealth.connectionState, 'day_finished');
@@ -1419,3 +1423,111 @@ test('TEST 36: Stale assigned room does not suppress a new authoritative arrival
   assert.deepEqual(state.getWaitingQueue().map(b => b.bookingId), ['B-STALE-ROOM']);
   assert.equal(state.bookings.get('B-STALE-ROOM')?.assignedRoom, undefined);
 });
+
+test('standby monitoring is read-only and hydrates a new day without automatically running it', { timeout: 15_000 }, async (t) => {
+  let active = false;
+  let concurrent = 0;
+  let peak = 0;
+  const requests: string[] = [];
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1', apiKey: 'test-key', rps: 4,
+      fetchFn: async (url, init) => {
+        const path = new URL(url).pathname.split('/').at(-1);
+        requests.push(`${init?.method ?? 'GET'} ${path}`);
+        peak = Math.max(peak, ++concurrent);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        concurrent -= 1;
+        if (!active) return makeJsonResponse({ error: 'No hotel day is running.' }, 409);
+        if (path === 'status') return makeJsonResponse({ hotel_time: '06:10', running: true });
+        if (path === 'rooms') return makeJsonResponse({ rooms: [] });
+        if (path === 'bookings') return makeJsonResponse({ bookings: [] });
+        return makeJsonResponse({ events: [] });
+      },
+    }),
+  });
+  t.after(() => controller.shutdown());
+  controller.startMonitoring();
+  controller.startMonitoring();
+  await waitForHotelState(() => controller.getSnapshot().apiHealth.connectionState === 'no_active_day');
+  assert.equal((await controller.performClean('101', 'manual attempt in standby', 'manual', true)).ok, false);
+  await Promise.all([controller.syncOnce(), controller.syncOnce()]);
+  assert.deepEqual([...new Set(requests)], ['GET status']);
+
+  active = true;
+  await waitForHotelState(() => requests.includes('GET events') && Boolean(controller.getSnapshot().lastEventPollAt));
+  assert.ok(requests.includes('GET rooms'));
+  assert.ok(requests.includes('GET bookings'));
+  assert.equal(controller.getSnapshot().engineMode, 'idle');
+  assert.equal(controller.setAutoStart(true).ok, false);
+  assert.equal(peak, 1);
+  assert.ok(requests.every((request) => request.startsWith('GET ')));
+});
+
+test('one-day opt-in survives transient errors and clears old-day state before reusing event IDs', { timeout: 30_000 }, async (t) => {
+  let phase: 'waiting' | 'outage' | 'first' | 'finished' | 'second' = 'waiting';
+  const eventCursors: Array<[string, string | null]> = [];
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1', apiKey: 'test-key', rps: 4, maxRetries: 0,
+      fetchFn: async (url, init) => {
+        const target = new URL(url);
+        assert.equal(init?.method, 'GET');
+        if (phase === 'waiting') return makeJsonResponse({ error: 'No hotel day is running.' }, 409);
+        if (phase === 'outage') return makeJsonResponse({ error: 'Temporarily unavailable' }, 503);
+        if (phase === 'finished') return makeJsonResponse({ hotel_time: '22:00', finished: true });
+        if (target.pathname.endsWith('/status')) return makeJsonResponse({ hotel_time: '06:10', run_id: phase, running: true });
+        if (target.pathname.endsWith('/rooms')) return makeJsonResponse({ rooms: [] });
+        if (target.pathname.endsWith('/bookings')) return makeJsonResponse({ bookings: [] });
+        const after = target.searchParams.get('after');
+        eventCursors.push([phase, after]);
+        return after === '0'
+          ? makeJsonResponse({ events: [{ event_id: 1, type: 'booking.created', hotel_time: '06:10',
+              data: { booking_id: phase, guest_name: 'Mock guest', room_type: 'single', arrival_time: '14:00' } }], next: 1 })
+          : makeJsonResponse({ events: [], next: 1 });
+      },
+    }),
+  });
+  t.after(() => controller.shutdown());
+  controller.startMonitoring();
+  await waitForHotelState(() => controller.getSnapshot().apiHealth.connectionState === 'no_active_day');
+  assert.equal(controller.setAutoStart(true).ok, true);
+  phase = 'outage';
+  await waitForHotelState(() => controller.getSnapshot().apiHealth.connectionState === 'backend_unavailable');
+  assert.equal(controller.getSnapshot().autoStartArmed, true);
+
+  phase = 'first';
+  await waitForHotelState(() => controller.getSnapshot().engineMode === 'running');
+  assert.equal(controller.getSnapshot().autoStartArmed, false);
+  assert.ok(controller.state.bookings.has('first'));
+  assert.equal(controller.toggleRoomBlock('101', true, 'Prior day only').ok, true);
+  assert.equal(controller.getSnapshot().summary.blockedRooms, 1);
+  controller.state.pendingCleanRooms.add('102');
+
+  phase = 'finished';
+  await waitForHotelState(() => controller.getSnapshot().runDayFinished);
+  assert.equal(controller.setAutoStart(true).ok, true);
+  phase = 'second';
+  await waitForHotelState(() => controller.getSnapshot().engineMode === 'running' && controller.state.bookings.has('second'));
+  assert.equal(controller.getSnapshot().runDayFinished, false);
+  assert.equal(controller.getSnapshot().autoStartArmed, false);
+  assert.equal(controller.getSnapshot().eventsProcessed, 1);
+  assert.equal(controller.state.bookings.has('first'), false);
+  assert.equal(controller.getSnapshot().summary.blockedRooms, 0);
+  assert.equal(controller.state.pendingCleanRooms.size, 0);
+  assert.deepEqual(eventCursors.filter(([, after]) => after === '0'), [['first', '0'], ['second', '0']]);
+});
+
+async function waitForHotelState(predicate: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 140; attempt += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.fail('Hotel controller did not reach the expected state.');
+}

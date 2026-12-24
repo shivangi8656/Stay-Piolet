@@ -6,10 +6,11 @@ interface StatusStripProps {
   snapshot: HotelSnapshot;
   busy: boolean;
   onSync: () => void;
+  onToggleAutoStart: (enabled: boolean) => void;
   onToggleRulesOnly: (rulesOnly: boolean) => void;
 }
 
-export function StatusStrip({ snapshot, busy, onSync, onToggleRulesOnly }: StatusStripProps) {
+export function StatusStrip({ snapshot, busy, onSync, onToggleAutoStart, onToggleRulesOnly }: StatusStripProps) {
   const { summary, apiHealth, engineMode, rulesOnly } = snapshot;
 
   const connMeta = (() => {
@@ -17,9 +18,8 @@ export function StatusStrip({ snapshot, busy, onSync, onToggleRulesOnly }: Statu
       case 'connected':
         return { label: 'Connected', color: 'text-green-700' };
       case 'no_active_day':
-        return { label: 'Connected · No Active Hotel Day', color: 'text-amber-700' };
       case 'day_finished':
-        return { label: 'Connected · Previous Day Finished', color: 'text-amber-700' };
+        return { label: 'Connected — Waiting for hotel day to start', color: 'text-green-700' };
       case 'auth_failed':
         return {
           label: apiHealth.configured ? 'Authentication Failed' : 'Authentication Failed (Key Missing)',
@@ -116,6 +116,16 @@ export function StatusStrip({ snapshot, busy, onSync, onToggleRulesOnly }: Statu
               Rules Only
             </button>
           </div>
+
+          <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700">
+            <input
+              type="checkbox"
+              checked={snapshot.autoStartArmed}
+              disabled={busy || (!snapshot.autoStartArmed && apiHealth.connectionState !== 'no_active_day' && apiHealth.connectionState !== 'day_finished')}
+              onChange={(event) => onToggleAutoStart(event.currentTarget.checked)}
+            />
+            Auto-start next day
+          </label>
 
           <button
             type="button"

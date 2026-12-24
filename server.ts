@@ -89,6 +89,15 @@ app.post('/api/control/start', (_req, res) => {
   res.status(result.ok ? 200 : 400).json({ ...result, snapshot: controller.getSnapshot() });
 });
 
+app.post('/api/control/auto-start', (req, res) => {
+  if (typeof req.body?.enabled !== 'boolean') {
+    res.status(400).json({ ok: false, message: 'enabled must be a boolean.' });
+    return;
+  }
+  const result = controller.setAutoStart(req.body.enabled);
+  res.status(result.ok ? 200 : 409).json({ ...result, snapshot: controller.getSnapshot() });
+});
+
 app.post('/api/control/stop', (_req, res) => {
   const result = controller.stop();
   res.json({ ...result, snapshot: controller.getSnapshot() });
@@ -309,16 +318,11 @@ async function startServer() {
     console.log(`Hotel API configured: ${controller.api.isConfigured ? 'yes' : 'no (set HOTEL_API_KEY in .env)'}`);
     console.log(`Rate limiter cap: ${controller.api.getHealthStats().currentRpsCap} req/s`);
     console.log(`Gemini hybrid intelligence: ${controller.gemini.isAvailable ? 'enabled' : 'fallback to deterministic rules'}`);
-    // Perform one read-only GET connectivity check on startup (never starts automation or sends POSTs)
-    if (controller.api.isConfigured) {
-      setTimeout(() => {
-        void controller.syncOnce();
-      }, 250);
-    }
+    controller.startMonitoring();
   });
 
   const shutdown = () => {
-    controller.stop('Server shutting down');
+    controller.shutdown();
     server.close(() => process.exit(0));
   };
   process.on('SIGINT', shutdown);

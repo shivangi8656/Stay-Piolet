@@ -432,6 +432,7 @@ export interface OperationalSummary {
 
 export interface HotelSnapshot {
   engineMode: EngineMode;
+  autoStartArmed: boolean;
   rulesOnly: boolean;
   hotelTime: string;
   runStatus: string;

@@ -225,6 +225,7 @@ export class HotelStateManager {
   applyStatusResponse(raw: unknown): {
     hotelTime: string;
     finished: boolean;
+    active: boolean;
     runStatus: string;
     clockRestarted: boolean;
     newSessionDetected: boolean;
@@ -238,7 +239,8 @@ export class HotelStateManager {
       if (!this.dayStartedAt) this.dayStartedAt = time;
     }
 
-    const status = pickStr(obj, ['status', 'state', 'run_status', 'phase']) ?? this.runStatus;
+    const reportedStatus = pickStr(obj, ['status', 'state', 'run_status', 'phase']);
+    const status = reportedStatus ?? this.runStatus;
     const nextMins = parseHotelTimeToMinutes(this.hotelTime);
 
     const finishedBool = pickBool(obj, ['finished', 'done', 'ended', 'is_finished', 'day_finished', 'completed']);
@@ -246,14 +248,16 @@ export class HotelStateManager {
 
     const explicitlyFinished =
       finishedBool === true ||
-      /\b(finish|ended|complete|closed|over|stopped)\b/i.test(status) ||
+      /\b(finish(?:ed)?|ended|complete(?:d)?|closed|over|stopped)\b/i.test(reportedStatus ?? '') ||
       (nextMins !== null && nextMins >= HOTEL_CONSTANTS.OPERATING_END_MINUTES && activeBool === false);
 
     const clockRestarted = prevMins !== null && nextMins !== null && nextMins + 60 < prevMins;
-    const explicitlyActive =
-      activeBool === true ||
-      finishedBool === false ||
-      /\b(running|active|in_progress|open)\b/i.test(status);
+    const explicitlyInactive = activeBool === false ||
+      /\b(idle|standby|waiting|inactive|not_started|scheduled)\b/i.test(reportedStatus ?? '');
+    const explicitlyActive = !explicitlyInactive && (
+      activeBool === true || finishedBool === false || /\b(running|active|in_progress|open)\b/i.test(status) ||
+      (Boolean(time) && nextMins !== null && nextMins < HOTEL_CONSTANTS.OPERATING_END_MINUTES)
+    );
 
     let newSessionDetected = false;
     if (explicitlyFinished) {
@@ -273,6 +277,7 @@ export class HotelStateManager {
     return {
       hotelTime: this.hotelTime,
       finished: this.runDayFinished,
+      active: !explicitlyFinished && explicitlyActive,
       runStatus: this.runStatus,
       clockRestarted,
       newSessionDetected,
