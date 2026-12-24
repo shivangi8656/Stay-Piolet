@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './src/server/config.ts';
+import { getDashboardAccess } from './src/server/operatorAccess.ts';
+import { reserveLocalHotelWriter } from './src/server/localWriterLock.ts';
 import { StayPilotController } from './src/server/controllerEngine.ts';
 import { ALLOWED_TOPICS } from './src/shared/types.ts';
 import type { EvalCategoryId, EvalMode } from './src/shared/evalTypes.ts';
@@ -17,8 +19,11 @@ const __dirname = path.dirname(__filename);
 const config = loadConfig();
 const controller = new StayPilotController({ config, runLabel: 'staypilot-web' });
 
+const access = getDashboardAccess(config.port, controller.api.isConfigured);
 const app = express();
 app.disable('x-powered-by');
+app.get('/healthz', (_req, res) => { res.json({ ok: true }); });
+app.use(access.middleware);
 app.use(express.json({ limit: '64kb' }));
 
 // Security headers suitable for local execution and AI Studio iframe embedding
@@ -278,9 +283,13 @@ app.use('/api', (_req, res) => {
 // ===== Static / Vite Integration =====
 
 async function startServer() {
+  if (controller.api.isConfigured) await reserveLocalHotelWriter();
   const distDir = path.resolve(__dirname, 'dist');
   const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(distDir);
 
+  if (access.publicDashboard && !isProd) {
+    throw new Error('Public dashboard requires a production build and NODE_ENV=production.');
+  }
   if (isProd) {
     app.use(express.static(distDir));
     app.get(/.*/, (_req, res) => {
@@ -295,7 +304,7 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  const server = app.listen(config.port, '0.0.0.0', () => {
+  const server = app.listen(config.port, access.host, () => {
     console.log(`StayPilot server running on http://localhost:${config.port}`);
     console.log(`Hotel API configured: ${controller.api.isConfigured ? 'yes' : 'no (set HOTEL_API_KEY in .env)'}`);
     console.log(`Rate limiter cap: ${controller.api.getHealthStats().currentRpsCap} req/s`);
@@ -316,4 +325,7 @@ async function startServer() {
   process.on('SIGTERM', shutdown);
 }
 
-void startServer();
+void startServer().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : 'StayPilot could not start.');
+  process.exitCode = 1;
+});

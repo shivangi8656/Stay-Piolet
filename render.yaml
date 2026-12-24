@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: staypilot-operator
+    runtime: node
+    plan: starter
+    branch: main
+    autoDeployTrigger: checksPass
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: 26.15.1
+      - key: NODE_ENV
+        value: production
+      - key: STAYPILOT_PUBLIC
+        value: "true"
+      - key: STAYPILOT_OPERATOR_PASSWORD
+        generateValue: true
