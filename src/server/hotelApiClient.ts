@@ -203,6 +203,7 @@ export class HotelApiClient {
   private latencySumMs = 0;
   private latencyCount = 0;
   private connected = false;
+  private writeGuard?: () => number | undefined;
   private connectionState: ConnectionState = 'disconnected';
   private lastStatusCode?: number;
   private lastSuccessAt?: string;
@@ -241,6 +242,18 @@ export class HotelApiClient {
 
   recordReconciliation(): void {
     this.reconciliations += 1;
+  }
+
+  setWriteGuard(guard: () => number | undefined): void {
+    this.writeGuard = guard;
+  }
+
+  recordInactiveDay(state: 'no_active_day' | 'day_finished', statusCode?: number): void {
+    this.connected = true;
+    this.connectionState = state;
+    if (statusCode !== undefined) this.lastStatusCode = statusCode;
+    this.lastError = undefined;
+    this.lastErrorAt = undefined;
   }
 
   getHealthStats(): ApiHealthStats {
@@ -356,6 +369,7 @@ export class HotelApiClient {
       throw new HotelApiError(msg, { endpoint, connectionState: 'auth_failed' });
     }
 
+    const writeSession = method === 'POST' ? this.writeGuard?.() : undefined;
     const url = `${this.baseUrl}${endpoint}`;
     const maxAttempts = method === 'GET' ? this.maxRetries + 1 : 2;
     const retryOnTimeout = opts?.retryOnTimeout ?? method === 'GET';
@@ -364,6 +378,10 @@ export class HotelApiClient {
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
         const result = await this.limiter.schedule(async () => {
+          if (method === 'POST' && this.writeGuard &&
+            (writeSession === undefined || writeSession !== this.writeGuard())) {
+            throw new HotelApiError('The hotel day changed before dispatch.', { endpoint, connectionState: 'connected' });
+          }
           this.totalRequests += 1;
           const started = Date.now();
           const controller = new AbortController();
@@ -394,11 +412,12 @@ export class HotelApiClient {
             if (!response.ok) {
               const readable = extractReadableError(text, response.statusText, [this.apiKey]);
               const connState = classifyConnectionError(response.status, readable, method);
+              const inactive = connState === 'no_active_day' || connState === 'day_finished';
               this.recordDiagnostic(`${method} ${endpoint}`, {
-                ok: false,
+                ok: inactive,
                 statusCode: response.status,
                 latencyMs: latency,
-                message: readable,
+                message: inactive ? 'Connected — Waiting for hotel day to start' : readable,
               });
               throw new HotelApiError(
                 `HTTP ${response.status} on ${method} ${endpoint}: ${readable}`,
@@ -466,6 +485,10 @@ export class HotelApiClient {
           (canRetryStatus || (apiErr.isTimeout && retryOnTimeout) || (!apiErr.statusCode && !apiErr.isTimeout && method === 'GET'));
 
         if (!canRetry) {
+          if (apiErr.connectionState === 'no_active_day' || apiErr.connectionState === 'day_finished') {
+            this.recordInactiveDay(apiErr.connectionState, apiErr.statusCode);
+            throw apiErr;
+          }
           this.failedRequests += 1;
           const isActionConflict409 =
             method === 'POST' && apiErr.statusCode === 409 && apiErr.connectionState === 'connected';

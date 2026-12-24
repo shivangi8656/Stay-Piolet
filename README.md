@@ -147,6 +147,14 @@ Coverage includes:
 - Local room/floor restrictions triggered by incident notices prevent StayPilot from assigning rooms inside restricted zones, while leaving physical guest relocations flagged for explicit operator review to avoid unnecessary disruption.
 - Runtime logs (`logs/*.jsonl`) and `.env` are excluded from Git via `.gitignore` to protect credentials and run data.
 
+## Waiting for a hotel day
+
+StayPilot polls the status endpoint while the dashboard is in standby. When a new
+day begins, it clears the previous session and immediately reads rooms, bookings
+and events. Select **Auto-start next day** in the dashboard to arm one run, then
+start the day yourself on the official assessment page. The setting is consumed
+when automation starts and must be armed again for the next day.
+
 ## Verification and deployment
 
 Run `npm ci`, `npm run lint`, `npm test`, `npm run build`, `npm run test:integration`

@@ -53,7 +53,14 @@ export class StayPilotController {
   private engineMode: EngineMode = 'idle';
   private rulesOnly = false;
   private loopTimer: ReturnType<typeof setTimeout> | null = null;
-  private tickInProgress = false;
+  private tickInProgress: Promise<void> | null = null;
+  private syncInProgress: Promise<ManualActionResult> | null = null;
+  private monitoring = false;
+  private autoStartArmed = false;
+  private hotelDay: 'unknown' | 'waiting' | 'active' | 'finished' = 'unknown';
+  private dayHydrated = false;
+  private sessionRevision = 0;
+  private activeDayId?: string;
   private lastEventPollAt?: string;
   private lastReportSyncAt?: string;
   private lastBookingsSyncWallMs = 0;
@@ -142,170 +149,137 @@ export class StayPilotController {
     this.emit();
   }
 
-  /**
-   * Manually polls all 4 documented read-only GET endpoints without starting automation
-   * and without executing any POST requests.
-   */
-  async syncOnce(): Promise<ManualActionResult> {
-    if (!this.api.isConfigured) {
-      const msg = 'HOTEL_API_KEY is not configured on the server. Add it to Secrets or .env and restart.';
-      this.logger.log({
-        hotelTime: this.state.hotelTime,
-        category: 'api_error',
-        action: 'Connectivity check failed',
-        source: 'system',
-        status: 'error',
-        reason: msg,
-      });
-      this.emit();
-      return { ok: false, message: msg };
-    }
-
-    const errors: string[] = [];
-    let anySuccess = false;
-    let detectedDayFinished = false;
-    let detectedNoActiveDay = false;
-    let detectedAuthFail = false;
-    let detectedRateLimit = false;
-    let detectedBackendUnavailable = false;
-    let detectedNetworkError = false;
-
-    const recordErr = (endpoint: string, err: unknown) => {
-      const msg = sanitizeErrorMessage(err, [this.config.hotelApiKey]);
-      const isExpectedInactive =
-        err instanceof HotelApiError &&
-        (err.connectionState === 'no_active_day' || err.connectionState === 'day_finished');
-      if (err instanceof HotelApiError) {
-        if (err.connectionState === 'day_finished') detectedDayFinished = true;
-        if (err.connectionState === 'no_active_day') detectedNoActiveDay = true;
-        if (err.connectionState === 'auth_failed') detectedAuthFail = true;
-        if (err.connectionState === 'rate_limited') detectedRateLimit = true;
-        if (err.connectionState === 'backend_unavailable') detectedBackendUnavailable = true;
-        if (err.connectionState === 'network_error') detectedNetworkError = true;
-      }
-      errors.push(msg);
-      this.logger.log({
-        hotelTime: this.state.hotelTime,
-        category: 'api_error',
-        action: `Sync ${endpoint} ${isExpectedInactive ? 'inactive' : 'failed'}`,
-        source: 'system',
-        status: isExpectedInactive ? 'warning' : 'error',
-        reason: msg,
-        endpoint,
-      });
-    };
-
-    try {
-      const statusRaw = await this.api.getStatus();
-      const statusRes = this.state.applyStatusResponse(statusRaw);
-      if (statusRes.newSessionDetected) {
-        this.resetForNewSession(`New hotel day detected at ${statusRes.hotelTime} (previous state cleared cleanly).`);
-        this.state.applyStatusResponse(statusRaw);
-      }
-      if (statusRes.finished) {
-        detectedDayFinished = true;
-      }
-      anySuccess = true;
-    } catch (err) {
-      recordErr('GET /status', err);
-    }
-
-    try {
-      const roomsRaw = await this.api.getRooms();
-      this.state.applyRoomsResponse(roomsRaw);
-      this.lastRoomsSyncWallMs = Date.now();
-      this.lastRoomsSyncHotelTime = this.state.hotelTime;
-      this.lastFreshRoomsCheckWallMs = this.lastRoomsSyncWallMs;
-      anySuccess = true;
-    } catch (err) {
-      recordErr('GET /rooms', err);
-    }
-
-    try {
-      const bookingsRaw = await this.api.getBookings();
-      this.state.applyBookingsReport(bookingsRaw);
-      this.lastBookingsSyncWallMs = Date.now();
-      this.lastReportSyncAt = new Date().toISOString();
-      this.api.recordReconciliation();
-      anySuccess = true;
-    } catch (err) {
-      recordErr('GET /bookings', err);
-    }
-
-    try {
-      await this.pollEventsAndEnrich();
-      anySuccess = true;
-    } catch (err) {
-      recordErr(`GET /events?after=${this.eventSync.getCursor()}`, err);
-    }
-
-    // If the hotel day is over (410), mark finished and stop any active loop cleanly
-    if (detectedDayFinished) {
-      this.state.runDayFinished = true;
-      if (this.loopTimer) {
-        clearTimeout(this.loopTimer);
-        this.loopTimer = null;
-      }
-      if (this.engineMode === 'running') {
-        this.engineMode = 'finished';
-      }
-    } else if (errors.length === 0 && !this.state.runDayFinished && this.engineMode === 'finished') {
-      // Fresh active session detected on manual Sync Now — return cleanly to standby without auto-starting
-      this.engineMode = 'idle';
-    }
-
-    if (anySuccess) {
-      this.lastRecommendedAllocations = optimizeCollectiveAllocations({
-        waitingGuests: this.state.getWaitingQueue(),
-        upcomingArrivals: this.state.getUpcomingArrivals(),
-        rooms: Array.from(this.state.rooms.values()),
-        allBookings: Array.from(this.state.bookings.values()),
-        hotelTime: this.state.hotelTime,
-      });
-      this.logger.log({
-        hotelTime: this.state.hotelTime,
-        category: 'reconcile',
-        action: detectedDayFinished
-          ? 'Connected — previous hotel day finished'
-          : 'Read-only API sync completed',
-        source: 'system',
-        status: detectedDayFinished || errors.length > 0 ? 'warning' : 'success',
-        reason: detectedDayFinished
-          ? `API authenticated at ${this.state.hotelTime}, but the previous hotel day is over (HTTP 410). Start a new practice or final run, then click Sync Now.`
-          : errors.length > 0
-            ? `Synced partial state at ${this.state.hotelTime}; ${errors.length} endpoint(s) reported errors.`
-            : `Synced /status, /rooms, /bookings, and /events at ${this.state.hotelTime}.`,
-      });
-      this.emit();
-      return {
-        ok: errors.length === 0 && !detectedDayFinished,
-        message: detectedDayFinished
-          ? `Connected to Azzurro Hotels API (${this.state.hotelTime}), but the previous hotel day is finished (HTTP 410). Start a new run, then click Sync Now.`
-          : errors.length === 0
-            ? `Connected and synced live hotel state at ${this.state.hotelTime}.`
-            : `Partial sync at ${this.state.hotelTime}: ${errors[0]}`,
-      };
-    }
-
-    this.emit();
-    const summaryMsg = detectedAuthFail
-      ? `Authentication failed: ${errors[0]}`
-      : detectedDayFinished
-        ? 'Connected to Azzurro Hotels API, but the previous hotel day is finished (HTTP 410). Start a new practice or final run, then click Sync Now.'
-        : detectedNoActiveDay
-          ? 'Connected to Azzurro Hotels API, but no active hotel day is running (HTTP 409). Start a practice or final run on your interview page, then click Sync Now.'
-          : detectedRateLimit
-            ? `Rate limited by Azzurro Hotels API: ${errors[0]}`
-            : detectedBackendUnavailable
-              ? `Azzurro Hotels backend unavailable: ${errors[0]}`
-              : detectedNetworkError
-                ? `Network error reaching Azzurro Hotels API: ${errors[0]}`
-                : errors[0] || 'Unable to reach Azzurro Hotels API.';
-
-    return { ok: false, message: summaryMsg };
+  startMonitoring(): void {
+    if (this.monitoring || !this.api.isConfigured) return;
+    this.monitoring = true;
+    this.api.setWriteGuard(() => this.hotelDay === 'active' ? this.sessionRevision : undefined);
+    this.scheduleNextTick(0);
   }
 
-  start(): ManualActionResult {
+  shutdown(): void {
+    this.monitoring = false;
+    this.stop('Server shutting down');
+  }
+
+  setAutoStart(enabled: boolean): ManualActionResult {
+    if (enabled && !this.monitoring) {
+      return { ok: false, message: 'Connect the hotel API before arming auto-start.' };
+    }
+    if (enabled && this.hotelDay !== 'waiting' && this.hotelDay !== 'finished') {
+      return { ok: false, message: 'Auto-start can be armed when the API confirms standby or a finished day.' };
+    }
+    this.autoStartArmed = enabled;
+    this.emit();
+    if (!this.tickInProgress) this.scheduleNextTick(0);
+    return { ok: true, message: enabled
+      ? 'Auto-start armed for the next hotel day you start on the assessment page.'
+      : 'Auto-start disarmed.' };
+  }
+
+  syncOnce(): Promise<ManualActionResult> {
+    if (this.syncInProgress) return this.syncInProgress;
+    this.syncInProgress = (async () => {
+      await this.tickInProgress;
+      return this.syncReadOnly(false);
+    })().finally(() => { this.syncInProgress = null; });
+    return this.syncInProgress;
+  }
+
+  private setInactiveDay(day: 'waiting' | 'finished', statusCode?: number): void {
+    this.hotelDay = day;
+    this.dayHydrated = false;
+    this.api.recordInactiveDay(day === 'waiting' ? 'no_active_day' : 'day_finished', statusCode);
+    if (day === 'finished') {
+      this.state.runDayFinished = true;
+      if (this.engineMode === 'running') this.engineMode = 'finished';
+    } else if (this.engineMode === 'running' || this.engineMode === 'finished') {
+      this.engineMode = 'idle';
+    }
+  }
+
+  private applyInactiveError(error: unknown): boolean {
+    if (!(error instanceof HotelApiError)) return false;
+    if (error.connectionState === 'no_active_day' || error.connectionState === 'day_finished') {
+      this.setInactiveDay(error.connectionState === 'no_active_day' ? 'waiting' : 'finished', error.statusCode);
+      return true;
+    }
+    return false;
+  }
+
+  private statusInProgress: Promise<boolean> | null = null;
+
+  private observeHotelDay(): Promise<boolean> {
+    if (this.statusInProgress) return this.statusInProgress;
+    this.statusInProgress = (async () => {
+      try {
+        const raw = await this.api.getStatus();
+        const data = raw as Record<string, unknown> | null;
+        const id = data?.run_id ?? data?.day_id ?? data?.session_id;
+        const dayId = typeof id === 'string' || typeof id === 'number' ? String(id) : undefined;
+        const status = this.state.applyStatusResponse(raw);
+        if (status.finished) {
+          this.setInactiveDay('finished');
+          return false;
+        }
+        if (!status.active) {
+          this.setInactiveDay('waiting');
+          return false;
+        }
+        if (status.newSessionDetected || this.hotelDay === 'waiting' || this.hotelDay === 'finished' ||
+          (dayId !== undefined && this.activeDayId !== undefined && dayId !== this.activeDayId)) {
+          this.resetForNewSession(`Active hotel day detected at ${status.hotelTime}.`);
+          this.state.applyStatusResponse(raw);
+          if (this.engineMode === 'finished' || (this.monitoring && this.engineMode === 'running')) {
+            this.engineMode = 'idle';
+          }
+        }
+        this.activeDayId = dayId ?? this.activeDayId;
+        this.hotelDay = 'active';
+        return true;
+      } catch (error) {
+        if (this.applyInactiveError(error)) return false;
+        if (this.hotelDay === 'active') this.hotelDay = 'unknown';
+        throw error;
+      }
+    })().finally(() => { this.statusInProgress = null; });
+    return this.statusInProgress;
+  }
+
+  private async syncReadOnly(monitorOnly: boolean): Promise<ManualActionResult> {
+    try {
+      if (await this.observeHotelDay()) {
+        if (!monitorOnly || !this.dayHydrated) {
+          await this.refreshHotelReports(true);
+          await this.pollEventsAndEnrich();
+          this.dayHydrated = true;
+          this.lastRecommendedAllocations = optimizeCollectiveAllocations({
+            waitingGuests: this.state.getWaitingQueue(),
+            upcomingArrivals: this.state.getUpcomingArrivals(),
+            rooms: Array.from(this.state.rooms.values()),
+            allBookings: Array.from(this.state.bookings.values()),
+            hotelTime: this.state.hotelTime,
+          });
+        }
+        return { ok: true, message: `Connected and synced live hotel state at ${this.state.hotelTime}.` };
+      }
+    } catch (error) {
+      if (!this.applyInactiveError(error)) {
+        const message = sanitizeErrorMessage(error, [this.config.hotelApiKey]);
+        if (!monitorOnly) this.logger.log({
+          hotelTime: this.state.hotelTime, category: 'api_error', action: 'Read-only sync failed',
+          source: 'system', status: 'error', reason: message,
+        });
+        return { ok: false, message };
+      }
+    } finally {
+      this.emit();
+    }
+    return this.hotelDay === 'finished'
+      ? { ok: false, message: 'Connected — previous hotel day finished.' }
+      : { ok: true, message: 'Connected — Waiting for hotel day to start' };
+  }
+
+  start(source: 'manual' | 'system' = 'manual'): ManualActionResult {
     if (this.engineMode === 'running') {
       return { ok: true, message: 'Automation engine is already running (singleton guard).' };
     }
@@ -316,12 +290,16 @@ export class StayPilotController {
       };
     }
 
+    if (this.hotelDay !== 'active' && this.monitoring) {
+      return { ok: false, message: 'Waiting for an active hotel day. Enable auto-start to arm the next day.' };
+    }
+    this.autoStartArmed = false;
     this.engineMode = 'running';
     this.logger.log({
       hotelTime: this.state.hotelTime,
       category: 'engine',
       action: 'Automation started',
-      source: 'manual',
+      source,
       status: 'info',
       reason: `Autonomous engine started in ${this.rulesOnly ? 'rules-only' : 'hybrid Gemini + rules'} mode. Rate cap ${this.api.getHealthStats().currentRpsCap} req/s.`,
     });
@@ -331,6 +309,7 @@ export class StayPilotController {
   }
 
   stop(reason = 'Stopped by operator'): ManualActionResult {
+    this.autoStartArmed = false;
     if (this.loopTimer) {
       clearTimeout(this.loopTimer);
       this.loopTimer = null;
@@ -347,10 +326,14 @@ export class StayPilotController {
       reason,
     });
     this.emit();
+    if (!this.tickInProgress) this.scheduleNextTick(1500);
     return { ok: true, message: reason };
   }
 
   private resetForNewSession(reason: string): void {
+    this.sessionRevision += 1;
+    this.activeDayId = undefined;
+    this.dayHydrated = false;
     this.eventSync.reset();
     this.state.reset();
     this.lastBookingsSyncWallMs = 0;
@@ -365,7 +348,6 @@ export class StayPilotController {
     this.replyRetryCounts.clear();
     this.lastWaitingBlockerLogged.clear();
     this.lastFreshRoomsCheckWallMs = 0;
-    this.roomsRefreshInFlight = null;
     this.logger.log({
       hotelTime: this.state.hotelTime,
       category: 'engine',
@@ -386,33 +368,40 @@ export class StayPilotController {
 
   private scheduleNextTick(delayMs: number): void {
     if (this.loopTimer) clearTimeout(this.loopTimer);
-    if (this.engineMode !== 'running') return;
+    if (!this.monitoring && this.engineMode !== 'running') return;
     this.loopTimer = setTimeout(() => {
+      this.loopTimer = null;
       void this.runTick();
     }, delayMs);
   }
 
   private async runTick(): Promise<void> {
-    if (this.engineMode !== 'running' || this.tickInProgress) return;
-    this.tickInProgress = true;
+    if ((!this.monitoring && this.engineMode !== 'running') || this.tickInProgress) return;
+    if (this.syncInProgress) {
+      this.scheduleNextTick(1500);
+      return;
+    }
+    this.tickInProgress = (async () => {
+      if (this.engineMode === 'running') {
+        await this.executeCycle();
+      } else {
+        const result = await this.syncReadOnly(true);
+        if (result.ok && this.hotelDay === 'active' && this.dayHydrated && this.autoStartArmed) {
+          this.start('system');
+        }
+      }
+    })();
     try {
-      await this.executeCycle();
-    } catch (err) {
-      const msg = sanitizeErrorMessage(err, [this.config.hotelApiKey]);
+      await this.tickInProgress;
+    } catch (error) {
       this.logger.log({
-        hotelTime: this.state.hotelTime,
-        category: 'api_error',
-        action: 'Controller cycle error',
-        source: 'system',
-        status: 'error',
-        reason: msg,
+        hotelTime: this.state.hotelTime, category: 'api_error', action: 'Controller cycle error',
+        source: 'system', status: 'error', reason: sanitizeErrorMessage(error, [this.config.hotelApiKey]),
       });
     } finally {
-      this.tickInProgress = false;
+      this.tickInProgress = null;
       this.emit();
-      if (this.engineMode === 'running') {
-        this.scheduleNextTick(1500);
-      }
+      if (!this.loopTimer) this.scheduleNextTick(1500);
     }
   }
 
@@ -424,17 +413,13 @@ export class StayPilotController {
   async executeCycle(): Promise<void> {
     let abortCycle = false;
     const runPhase = async (phase: string, fn: () => Promise<void>) => {
-      if (abortCycle || this.state.runDayFinished) return;
+      if (abortCycle || this.state.runDayFinished || (this.monitoring && this.engineMode !== 'running')) return;
       try {
         await fn();
       } catch (err) {
         if (err instanceof HotelApiError) {
-          if (err.connectionState === 'day_finished') {
-            this.state.runDayFinished = true;
-            abortCycle = true;
-            return;
-          }
-          if (err.connectionState === 'no_active_day' || err.connectionState === 'auth_failed') {
+          if (this.applyInactiveError(err) || err.connectionState === 'auth_failed' ||
+            (this.monitoring && phase === 'reconcileState')) {
             abortCycle = true;
             return;
           }
@@ -470,6 +455,7 @@ export class StayPilotController {
       return;
     }
 
+    if (this.hotelDay === 'waiting' || (this.monitoring && this.hotelDay !== 'active')) return;
     await runPhase('pollEventsAndEnrich', () => this.pollEventsAndEnrich());
 
     // Execute prioritized tasks strictly according to deadlines, safety, and capacity
@@ -492,14 +478,18 @@ export class StayPilotController {
     await runPhase('normalReplies', () => this.processPendingReplies({ safetyOnly: false }));
   }
 
-  private async withRoomMutationLock<T>(fn: () => Promise<T>): Promise<T> {
+  private async withRoomMutationLock(fn: () => Promise<ManualActionResult>): Promise<ManualActionResult> {
     let release!: () => void;
+    const revision = this.sessionRevision;
     const prev = this.roomMutationChain;
     this.roomMutationChain = new Promise<void>((resolve) => {
       release = resolve;
     });
     await prev;
     try {
+      if (revision !== this.sessionRevision) {
+        return { ok: false, message: 'The hotel day changed before dispatch.' };
+      }
       return await fn();
     } finally {
       release();
@@ -515,15 +505,18 @@ export class StayPilotController {
       await this.roomsRefreshInFlight;
       return;
     }
+    const revision = this.sessionRevision;
     this.roomsRefreshInFlight = (async () => {
       try {
         const roomsRaw = await this.api.getRooms();
+        if (revision !== this.sessionRevision) return;
         this.state.applyRoomsResponse(roomsRaw);
         const doneWall = Date.now();
         this.lastRoomsSyncWallMs = doneWall;
         this.lastRoomsSyncHotelTime = this.state.hotelTime;
         this.lastFreshRoomsCheckWallMs = doneWall;
-      } catch {
+      } catch (error) {
+        this.applyInactiveError(error);
         // Keep last known authoritative snapshot if transient GET fails
       } finally {
         this.roomsRefreshInFlight = null;
@@ -557,62 +550,36 @@ export class StayPilotController {
   }
 
   private async reconcileState(forceAll: boolean): Promise<void> {
+    if (!await this.observeHotelDay()) return;
+    if (this.monitoring && !forceAll && this.engineMode !== 'running') return;
     try {
-      const statusRaw = await this.api.getStatus();
-      const statusRes = this.state.applyStatusResponse(statusRaw);
-      if (statusRes.newSessionDetected) {
-        this.resetForNewSession(`New hotel day detected at ${statusRes.hotelTime} (previous state cleared cleanly).`);
-        this.state.applyStatusResponse(statusRaw);
-      }
-    } catch (err) {
-      if (err instanceof HotelApiError && err.connectionState === 'day_finished') {
-        this.state.runDayFinished = true;
-        return;
-      }
-      if (err instanceof HotelApiError && err.connectionState === 'no_active_day') {
-        this.stop('Connected to API, but no active hotel day is running (HTTP 409).');
-        throw err;
-      }
-      throw err;
+      await this.refreshHotelReports(forceAll);
+    } catch (error) {
+      this.applyInactiveError(error);
+      throw error;
     }
+  }
 
-    // Do NOT poll /rooms or /bookings after the hotel day has finished (avoids HTTP 410 loop)
-    if (this.state.runDayFinished) {
-      return;
-    }
-
+  private async refreshHotelReports(forceAll: boolean): Promise<void> {
     const nowWall = Date.now();
     const hotelTimeChanged =
       this.state.hotelTime !== '--:--' && this.state.hotelTime !== this.lastRoomsSyncHotelTime;
-    try {
-      if (forceAll || hotelTimeChanged || nowWall - this.lastRoomsSyncWallMs >= 3_500) {
-        const roomsRaw = await this.api.getRooms();
-        this.state.applyRoomsResponse(roomsRaw);
-        this.lastRoomsSyncWallMs = nowWall;
-        this.lastRoomsSyncHotelTime = this.state.hotelTime;
-        this.lastFreshRoomsCheckWallMs = nowWall;
-      }
+    if (forceAll || hotelTimeChanged || nowWall - this.lastRoomsSyncWallMs >= 3_500) {
+      const roomsRaw = await this.api.getRooms();
+      this.state.applyRoomsResponse(roomsRaw);
+      this.lastRoomsSyncWallMs = nowWall;
+      this.lastRoomsSyncHotelTime = this.state.hotelTime;
+      this.lastFreshRoomsCheckWallMs = nowWall;
+    }
 
-      const unresolvedWaiting = this.state.getWaitingQueue().some((b) => !b.roomTypeKnown);
-      // A whole 30-hotel-minute waiting window is only ~22.5 real seconds in practice.
-      // Bound extra booking refreshes, but don't wait twenty seconds when arrivals lack data.
-      if (forceAll || nowWall - this.lastBookingsSyncWallMs >= (unresolvedWaiting ? 3_000 : 20_000)) {
-        const bookingsRaw = await this.api.getBookings();
-        this.state.applyBookingsReport(bookingsRaw);
-        this.lastBookingsSyncWallMs = nowWall;
-        this.lastReportSyncAt = new Date().toISOString();
-        this.api.recordReconciliation();
-      }
-    } catch (err) {
-      if (err instanceof HotelApiError && err.connectionState === 'day_finished') {
-        this.state.runDayFinished = true;
-        return;
-      }
-      if (err instanceof HotelApiError && err.connectionState === 'no_active_day') {
-        this.stop('Connected to API, but no active hotel day is running (HTTP 409).');
-        throw err;
-      }
-      throw err;
+    const unresolvedWaiting = this.state.getWaitingQueue().some((booking) => !booking.roomTypeKnown);
+    // Unknown arrivals need a faster booking refresh within their short practice window.
+    if (forceAll || nowWall - this.lastBookingsSyncWallMs >= (unresolvedWaiting ? 3_000 : 20_000)) {
+      const bookingsRaw = await this.api.getBookings();
+      this.state.applyBookingsReport(bookingsRaw);
+      this.lastBookingsSyncWallMs = nowWall;
+      this.lastReportSyncAt = new Date().toISOString();
+      this.api.recordReconciliation();
     }
   }
 
@@ -1180,6 +1147,13 @@ export class StayPilotController {
     }
   }
 
+  private blockedAction(source: string): ManualActionResult | undefined {
+    if (this.state.runDayFinished || this.hotelDay === 'waiting' ||
+      (this.monitoring && (this.hotelDay !== 'active' || (source !== 'manual' && this.engineMode !== 'running')))) {
+      return { ok: false, message: 'A running hotel day is required for this action.' };
+    }
+  }
+
   // ===== Validated Action Executors (Shared by Automation AND Manual Controls) =====
 
   async performAssign(
@@ -1189,13 +1163,12 @@ export class StayPilotController {
     source: 'rule' | 'gemini_validated' | 'gemini_fallback' | 'manual',
     allowRelocation: boolean,
   ): Promise<ManualActionResult> {
-    if (this.state.runDayFinished) {
-      return { ok: false, message: 'Operating day has finished; writes are halted.' };
-    }
+    const revision = this.sessionRevision;
+    const blocked = this.blockedAction(source);
+    if (blocked) return blocked;
     return this.withRoomMutationLock(async () => {
-      if (this.state.runDayFinished) {
-        return { ok: false, message: 'Operating day has finished; writes are halted.' };
-      }
+      const blocked = this.blockedAction(source);
+      if (blocked) return blocked;
       if (this.state.pendingAssignBookingIds.has(bookingId) || this.state.pendingAssignRooms.has(roomCode)) {
         this.state.counters.duplicateActionsPrevented += 1;
         return { ok: false, message: `Assignment already in flight for ${bookingId} / room ${roomCode}.` };
@@ -1203,6 +1176,10 @@ export class StayPilotController {
 
       if (this.lastRoomsSyncWallMs > 0) {
         await this.ensureFreshRooms(1_500);
+      }
+
+      if (revision !== this.sessionRevision) {
+        return { ok: false, message: 'The hotel day changed before dispatch.' };
       }
 
       const booking = this.state.bookings.get(bookingId);
@@ -1238,6 +1215,7 @@ export class StayPilotController {
       this.state.pendingAssignRooms.add(roomCode);
       try {
         const { data, latencyMs } = await this.api.assignRoom(bookingId, roomCode);
+        if (revision !== this.sessionRevision) return { ok: false, message: 'The hotel day changed during dispatch.' };
         const isUpgrade = Boolean(booking && room && booking.requestedRoomType !== room.roomType);
         const isStepFreeF1 = Boolean(booking && room && (booking.stepFree || booking.preferences.mandatory.stepFree) && room.floor === 1);
         this.state.recordAssignSuccess(bookingId, roomCode, isUpgrade, isStepFreeF1);
@@ -1255,14 +1233,15 @@ export class StayPilotController {
         this.emit();
         return { ok: true, message: `Assigned ${bookingId} to room ${roomCode}.`, data };
       } catch (err) {
+        if (revision !== this.sessionRevision) return { ok: false, message: 'The hotel day changed during dispatch.' };
         return this.handlePostFailure('assign', `Assign ${bookingId} -> ${roomCode}`, err, async () => {
           await this.reconcileState(true);
           const refreshed = this.state.bookings.get(bookingId);
           return refreshed?.assignedRoom === roomCode;
         });
       } finally {
-        this.state.pendingAssignBookingIds.delete(bookingId);
-        this.state.pendingAssignRooms.delete(roomCode);
+        if (revision === this.sessionRevision) this.state.pendingAssignBookingIds.delete(bookingId);
+        if (revision === this.sessionRevision) this.state.pendingAssignRooms.delete(roomCode);
       }
     });
   }
@@ -1273,16 +1252,19 @@ export class StayPilotController {
     source: 'rule' | 'gemini_validated' | 'gemini_fallback' | 'manual',
     forceClean: boolean,
   ): Promise<ManualActionResult> {
-    if (this.state.runDayFinished) {
-      return { ok: false, message: 'Operating day has finished; writes are halted.' };
-    }
+    const revision = this.sessionRevision;
+    const blocked = this.blockedAction(source);
+    if (blocked) return blocked;
     return this.withRoomMutationLock(async () => {
-      if (this.state.runDayFinished) {
-        return { ok: false, message: 'Operating day has finished; writes are halted.' };
-      }
+      const blocked = this.blockedAction(source);
+      if (blocked) return blocked;
 
       if (this.lastRoomsSyncWallMs > 0) {
         await this.ensureFreshRooms(1_200);
+      }
+
+      if (revision !== this.sessionRevision) {
+        return { ok: false, message: 'The hotel day changed before dispatch.' };
       }
 
       const room = this.state.rooms.get(roomCode);
@@ -1314,6 +1296,7 @@ export class StayPilotController {
       this.state.pendingCleanRooms.add(roomCode);
       try {
         const { data, latencyMs } = await this.api.cleanRoom(roomCode);
+        if (revision !== this.sessionRevision) return { ok: false, message: 'The hotel day changed during dispatch.' };
         this.state.recordCleanStarted(roomCode, reason);
         this.logger.log({
           hotelTime: this.state.hotelTime,
@@ -1329,13 +1312,14 @@ export class StayPilotController {
         this.emit();
         return { ok: true, message: `Cleaner dispatched to room ${roomCode} (30m job).`, data };
       } catch (err) {
+        if (revision !== this.sessionRevision) return { ok: false, message: 'The hotel day changed during dispatch.' };
         return this.handlePostFailure('clean', `Clean Room ${roomCode}`, err, async () => {
           await this.reconcileState(true);
           const rm = this.state.rooms.get(roomCode);
           return Boolean(rm?.cleaning || rm?.cleanerInside);
         });
       } finally {
-        this.state.pendingCleanRooms.delete(roomCode);
+        if (revision === this.sessionRevision) this.state.pendingCleanRooms.delete(roomCode);
       }
     });
   }
@@ -1347,16 +1331,19 @@ export class StayPilotController {
     ticketId?: string,
     forceRepair = false,
   ): Promise<ManualActionResult> {
-    if (this.state.runDayFinished) {
-      return { ok: false, message: 'Operating day has finished; writes are halted.' };
-    }
+    const revision = this.sessionRevision;
+    const blocked = this.blockedAction(source);
+    if (blocked) return blocked;
     return this.withRoomMutationLock(async () => {
-      if (this.state.runDayFinished) {
-        return { ok: false, message: 'Operating day has finished; writes are halted.' };
-      }
+      const blocked = this.blockedAction(source);
+      if (blocked) return blocked;
 
       if (this.lastRoomsSyncWallMs > 0) {
         await this.ensureFreshRooms(1_500);
+      }
+
+      if (revision !== this.sessionRevision) {
+        return { ok: false, message: 'The hotel day changed before dispatch.' };
       }
 
       const room = this.state.rooms.get(roomCode);
@@ -1387,6 +1374,7 @@ export class StayPilotController {
       this.state.pendingRepairRooms.add(roomCode);
       try {
         const { data, latencyMs } = await this.api.repairRoom(roomCode);
+        if (revision !== this.sessionRevision) return { ok: false, message: 'The hotel day changed during dispatch.' };
         this.state.recordRepairStarted(roomCode, ticketId);
         this.logger.log({
           hotelTime: this.state.hotelTime,
@@ -1402,12 +1390,13 @@ export class StayPilotController {
         this.emit();
         return { ok: true, message: `Repair person dispatched to room ${roomCode} (45m job).`, data };
       } catch (err) {
+        if (revision !== this.sessionRevision) return { ok: false, message: 'The hotel day changed during dispatch.' };
         return this.handlePostFailure('repair', `Repair Room ${roomCode}`, err, async () => {
           await this.reconcileState(true);
           return Boolean(this.state.rooms.get(roomCode)?.repairing);
         });
       } finally {
-        this.state.pendingRepairRooms.delete(roomCode);
+        if (revision === this.sessionRevision) this.state.pendingRepairRooms.delete(roomCode);
       }
     });
   }
@@ -1420,9 +1409,9 @@ export class StayPilotController {
     source: 'rule' | 'gemini_validated' | 'gemini_fallback' | 'manual',
     reason: string,
   ): Promise<ManualActionResult> {
-    if (this.state.runDayFinished) {
-      return { ok: false, message: 'Operating day has finished; writes are halted.' };
-    }
+    const revision = this.sessionRevision;
+    const blocked = this.blockedAction(source);
+    if (blocked) return blocked;
     if (this.uncertainReplyMessageIds.has(messageId)) {
       this.state.counters.duplicateActionsPrevented += 1;
       return {
@@ -1473,6 +1462,7 @@ export class StayPilotController {
       });
       this.replyRetryCounts.delete(messageId);
       this.uncertainReplyMessageIds.delete(messageId);
+      if (revision !== this.sessionRevision) return { ok: false, message: 'The hotel day changed during dispatch.' };
       this.state.recordReplySent(messageId, text.trim(), finalTopics, finalEscalate, source);
       this.logger.log({
         hotelTime: this.state.hotelTime,
@@ -1492,6 +1482,7 @@ export class StayPilotController {
         data,
       };
     } catch (err) {
+      if (revision !== this.sessionRevision) return { ok: false, message: 'The hotel day changed during dispatch.' };
       return this.handlePostFailure(
         'reply',
         `Reply to ${messageId}`,
@@ -1503,7 +1494,7 @@ export class StayPilotController {
         messageId,
       );
     } finally {
-      this.state.pendingReplyMessageIds.delete(messageId);
+      if (revision === this.sessionRevision) this.state.pendingReplyMessageIds.delete(messageId);
     }
   }
 
@@ -1518,6 +1509,10 @@ export class StayPilotController {
     verifyApplied: () => Promise<boolean>,
     uncertainReplyMessageId?: string,
   ): Promise<ManualActionResult> {
+    if (this.applyInactiveError(err)) {
+      this.emit();
+      return { ok: false, message: 'No active hotel day. No further actions will be sent.' };
+    }
     const cleanMsg = sanitizeErrorMessage(err, [this.config.hotelApiKey]);
 
     // Reconcile server-enforced reply-once HTTP 409 ("This message already has a reply.") cleanly
@@ -1831,25 +1826,13 @@ export class StayPilotController {
         title: 'Authentication Failed — HOTEL_API_KEY missing',
         detail: 'Add your Azzurro Hotels API key to the server environment (Secrets or .env) to connect to the live hotel.',
       });
-    } else if (apiHealth.connectionState === 'day_finished') {
-      alerts.push({
-        alertId: 'api-day-finished',
-        severity: 'warning',
-        category: 'api',
-        title: `Connected · Previous Hotel Day Finished${apiHealth.lastStatusCode ? ` (HTTP ${apiHealth.lastStatusCode})` : ''}`,
-        detail:
-          apiHealth.lastError ||
-          'API authentication succeeded, but the previous hotel day is over. Start a new practice or final run on your interview page, then click Sync Now.',
-      });
-    } else if (apiHealth.connectionState === 'no_active_day') {
+    } else if (apiHealth.connectionState === 'day_finished' || apiHealth.connectionState === 'no_active_day') {
       alerts.push({
         alertId: 'api-no-day',
-        severity: 'warning',
+        severity: 'info',
         category: 'api',
-        title: 'Connected · No Active Hotel Day (HTTP 409)',
-        detail:
-          apiHealth.lastError ||
-          'API connection and Bearer authentication succeeded, but no hotel day is running yet. Start a run on your interview page, then click Sync Now.',
+        title: 'Connected — Waiting for hotel day to start',
+        detail: 'StayPilot monitors status. Start the day on the official assessment page.',
       });
     } else if (apiHealth.connectionState === 'auth_failed') {
       alerts.push({
@@ -1977,6 +1960,7 @@ export class StayPilotController {
 
     return {
       engineMode: this.engineMode,
+      autoStartArmed: this.autoStartArmed,
       rulesOnly: this.rulesOnly,
       hotelTime: this.state.hotelTime,
       runStatus: this.state.runStatus,

@@ -22,6 +22,8 @@ async function callJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const stayPilotApi = {
   getState: () => callJson<HotelSnapshot>('/api/state'),
   start: () => callJson<ApiActionResponse>('/api/control/start', { method: 'POST' }),
+  setAutoStart: (enabled: boolean) =>
+    callJson<ApiActionResponse>('/api/control/auto-start', { method: 'POST', body: JSON.stringify({ enabled }) }),
   stop: () => callJson<ApiActionResponse>('/api/control/stop', { method: 'POST' }),
   sync: () => callJson<ApiActionResponse>('/api/control/sync', { method: 'POST' }),
   reset: () => callJson<ApiActionResponse>('/api/control/reset', { method: 'POST' }),

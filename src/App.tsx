@@ -126,6 +126,7 @@ export default function App() {
         <StatusStrip
           snapshot={snapshot}
           busy={busy}
+          onToggleAutoStart={(enabled) => void runAction(() => stayPilotApi.setAutoStart(enabled))}
           onSync={() => void runAction(() => stayPilotApi.sync())}
           onToggleRulesOnly={(rulesOnly) => void runAction(() => stayPilotApi.setRulesOnly(rulesOnly))}
         />

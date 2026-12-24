@@ -134,8 +134,23 @@ test('built dashboard authenticates operators, streams state and syncs with a mo
   });
   assert.equal(mode.status, 200);
 
-  const started = await fetch(`${url}/api/control/start`, { method: 'POST', headers });
-  assert.equal(started.status, 200);
+  mock.inactiveDay409 = true;
+  let waiting = false;
+  for (let attempt = 0; attempt < 100 && !waiting; attempt += 1) {
+    const current = await fetch(`${url}/api/state`, { headers }).then((response) => response.json());
+    waiting = current.apiHealth.connectionState === 'no_active_day';
+    if (!waiting) await delay(100);
+  }
+  assert.equal(waiting, true);
+  assert.equal(mock.postCalls.length, 0);
+  const armed = await fetch(`${url}/api/control/auto-start`, {
+    method: 'POST',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: true }),
+  });
+  assert.equal(armed.status, 200);
+  assert.equal((await armed.json()).snapshot.autoStartArmed, true);
+  mock.inactiveDay409 = false;
   for (let attempt = 0; attempt < 100 && mock.guestsAssigned < 2; attempt += 1) await delay(100);
   const stopped = await fetch(`${url}/api/control/stop`, { method: 'POST', headers });
   assert.equal(stopped.status, 200);
