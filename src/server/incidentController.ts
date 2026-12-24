@@ -107,6 +107,42 @@ function parseWordDurationMinutes(text: string): number | undefined {
   return undefined;
 }
 
+function parseRequestedRoomCount(text: string): number | undefined {
+  if (/\ba\s+couple\s+of\s+(?:empty|clean|ready|vacant|available|suitable|free)?\s*rooms?\b/i.test(text)) {
+    return 2;
+  }
+  const match = /\b(?:any\s+)?(one|two|three|four|five|six|[1-6])\s+(?:(?:empty|clean|ready|vacant|available|suitable|free|adjacent|quiet)\s+){0,3}rooms?\b/i.exec(text);
+  if (!match) return undefined;
+  const tok = match[1].toLowerCase();
+  const map: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6 };
+  const n = map[tok] ?? Number.parseInt(tok, 10);
+  return Number.isInteger(n) && n >= 1 && n <= 6 ? n : undefined;
+}
+
+function selectFlexibleNoticeRooms(rooms: RoomInfo[], count: number, preferFamily: boolean): RoomInfo[] {
+  const candidates = rooms.filter((r) => !r.reservedByNoticeId && !r.repairing);
+  const scored = candidates.map((r) => {
+    const isOccupied = Boolean(r.occupied || r.occupiedBy || r.currentBookingId);
+    let score = 0;
+    // Strongly prefer already vacant + clean rooms first
+    if (!isOccupied && !r.dirty && !r.cleaning && !r.cleanerInside) score += 1000;
+    else if (!isOccupied && r.dirty && !r.cleaning && !r.cleanerInside) score += 500;
+    else if (!isOccupied && (r.cleaning || r.cleanerInside)) score += 450;
+    else score += 50; // occupied only as last resort
+
+    // Preserve scarce step-free Floor 1 and family rooms unless specifically asked
+    if (preferFamily && r.roomType === 'family') score += 80;
+    else if (!preferFamily && r.roomType === 'family') score -= 40;
+    else if (r.roomType === 'single') score += 20;
+    if (r.floor === 1) score -= 50;
+    if (r.needsRepair) score -= 300;
+    if (r.blocked) score -= 120;
+    return { room: r, score };
+  });
+  scored.sort((a, b) => b.score - a.score || a.room.room.localeCompare(b.room.room));
+  return scored.slice(0, count).map((s) => s.room);
+}
+
 function expandTargetRooms(affectedRooms: Set<string>, affectedFloors: Set<number>): string[] {
   const out = new Set<string>(affectedRooms);
   for (const f of affectedFloors) {
@@ -486,7 +522,25 @@ export function analyzeNoticeDeterministic(params: {
   }
 
   const reqStateList = Array.from(requiredStates);
+  let flexibleRoomSelectionNote: string | undefined;
+
+  // Handle novel notices asking for "any N empty/clean/suitable rooms" without explicit room numbers
+  if (affectedRooms.size === 0 && affectedFloors.size === 0) {
+    const requestedCount = parseRequestedRoomCount(cleanText);
+    if (requestedCount && (isEmptyOrVacant || isCleanReq || isClosure)) {
+      const preferFamily = /\bfamily\b/i.test(cleanText);
+      const picked = selectFlexibleNoticeRooms(rooms, requestedCount, preferFamily);
+      if (picked.length > 0) {
+        for (const rm of picked) affectedRooms.add(rm.room);
+        flexibleRoomSelectionNote = `Auto-selected ${picked.length} feasible room(s) (${picked.map((r) => r.room).join(', ')}) preserving Floor 1 step-free and family inventory where possible.`;
+      }
+    }
+  }
+
   const restrictions: string[] = [];
+  if (flexibleRoomSelectionNote) {
+    restrictions.push(flexibleRoomSelectionNote);
+  }
   for (const f of affectedFloors) {
     restrictions.push(`Restrict Floor ${f} from new room assignments${holdUntil ? ` until ${holdUntil}` : deadline ? ` until ${deadline}` : ''}`);
   }

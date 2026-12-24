@@ -51,6 +51,13 @@ const SAFETY_PATTERNS = [
   /\bweapon\b/i,
   /\bintruder\b/i,
   /\bstranger\b/i,
+  // Multilingual safety cues (ES/FR/DE/IT/PT/ZH)
+  /\b(fuego|incendio|humo|fuga de gas|emergencia|peligro|herid[oa]|polic[ií]a|ambulancia)\b/i,
+  /\b(incendie|fum[ée]e|fuite de gaz|urgence|danger|bless[ée]|secours)\b/i,
+  /\b(feuer|brand|rauch|gasleck|notfall|gefahr|verletzt|krankenwagen|polizei)\b/i,
+  /\b(fuoco|fumo|fuga di gas|emergenza|pericolo|ferit[oa]|incendio)\b/i,
+  /\b(fogo|fuma[çc]a|vazamento de g[áa]s|emerg[êe]ncia|perigo)\b/i,
+  /(着火|火灾|烟雾|煤气泄漏|燃气泄漏|漏电|紧急|危险|受伤|救护车|报警|困在)/,
 ];
 
 const REFUND_PATTERNS = [
@@ -65,6 +72,13 @@ const REFUND_PATTERNS = [
   /\bpartial\s*refund\b/i,
   /\breduced\s*rate\b/i,
   /\bfree\s*night\b/i,
+  // Multilingual refund/compensation cues (ES/FR/DE/IT/PT/ZH)
+  /\b(reembolso|devoluci[oó]n|compensaci[oó]n|descuento)\b/i,
+  /\b(remboursement|rembourser|d[ée]dommagement|r[ée]duction)\b/i,
+  /\b(erstattung|r[üu]ckerstattung|entsch[äa]digung|rabatt)\b/i,
+  /\b(rimborso|risarcimento|sconto)\b/i,
+  /\b(reembolso|indeniza[çc][ãa]o|desconto)\b/i,
+  /(退款|退钱|赔偿|补偿|减免|打折)/,
 ];
 
 const FORBIDDEN_PROMISE_PATTERNS = [

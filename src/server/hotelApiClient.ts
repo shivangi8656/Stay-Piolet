@@ -25,7 +25,7 @@ function extractReadableError(rawText: string, statusText: string, secrets: stri
   return statusText || 'Unknown error';
 }
 
-function classifyConnectionError(statusCode: number | undefined, message: string): ConnectionState {
+function classifyConnectionError(statusCode: number | undefined, message: string, method?: 'GET' | 'POST'): ConnectionState {
   if (statusCode === 401 || statusCode === 403) return 'auth_failed';
   if (statusCode === 429) return 'rate_limited';
   if (
@@ -34,8 +34,18 @@ function classifyConnectionError(statusCode: number | undefined, message: string
   ) {
     return 'day_finished';
   }
-  if (statusCode === 409 || /no hotel day is running|no active (hotel )?day|start one on your interview page/i.test(message)) {
+  if (/no hotel day is running|no active (hotel )?day|start one on your interview page|no run is active/i.test(message)) {
     return 'no_active_day';
+  }
+  if (
+    statusCode === 409 &&
+    method !== 'POST' &&
+    !/already has a reply|already assigned|occupied|dirty|clean|repair|busy|too small|step[- ]?free|not found|invalid/i.test(message)
+  ) {
+    return 'no_active_day';
+  }
+  if (statusCode === 409 && method === 'POST') {
+    return 'connected';
   }
   if (statusCode !== undefined && statusCode >= 500) {
     return 'backend_unavailable';
@@ -383,7 +393,7 @@ export class HotelApiClient {
             this.lastStatusCode = response.status;
             if (!response.ok) {
               const readable = extractReadableError(text, response.statusText, [this.apiKey]);
-              const connState = classifyConnectionError(response.status, readable);
+              const connState = classifyConnectionError(response.status, readable, method);
               this.recordDiagnostic(`${method} ${endpoint}`, {
                 ok: false,
                 statusCode: response.status,
@@ -457,9 +467,17 @@ export class HotelApiClient {
 
         if (!canRetry) {
           this.failedRequests += 1;
-          // API IS reachable on 409/410 (no active day / finished day), just not running an active day
-          this.connected = false;
-          this.connectionState = apiErr.connectionState;
+          const isActionConflict409 =
+            method === 'POST' && apiErr.statusCode === 409 && apiErr.connectionState === 'connected';
+          if (isActionConflict409) {
+            // Domain conflict (e.g. already replied, room occupied) proves the API is connected and active
+            this.connected = true;
+            this.connectionState = 'connected';
+          } else {
+            // API IS reachable on 409/410 (no active day / finished day), just not running an active day
+            this.connected = false;
+            this.connectionState = apiErr.connectionState;
+          }
           this.lastStatusCode = apiErr.statusCode;
           this.lastError = apiErr.message;
           this.lastErrorAt = new Date().toISOString();

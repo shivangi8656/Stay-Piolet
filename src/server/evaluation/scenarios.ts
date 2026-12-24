@@ -247,6 +247,17 @@ export const NOTICE_CASES: NoticeEvalCase[] = [
     preBrokenRooms: [{ room: '305', issue: 'Window latch fault' }],
     objective: { notice_id: 'NT10', text: 'Complex multi-req', posted_at: '10:00', deadline: '12:30', hold_until: '13:30', rooms: ['204', '305'], require_vacant: true, require_clean: true, require_repaired: true, require_unassigned_during_hold: true },
   },
+  {
+    id: 'NT11',
+    category: 'novel_flexible_count',
+    label: 'Novel flexible: "any two empty clean rooms" with no room codes',
+    postedAt: '14:00',
+    deadline: '16:00',
+    holdUntil: '17:00',
+    text: 'Emergency inspection standby: please keep any two empty clean rooms available at 16:00 and hold them for one hour.',
+    preDirtyRooms: ['201', '202', '301'],
+    objective: { notice_id: 'NT11', text: 'Any two empty clean rooms', posted_at: '14:00', deadline: '16:00', hold_until: '17:00', rooms: [], require_vacant: true, require_clean: true, require_repaired: false, require_unassigned_during_hold: true },
+  },
 ];
 
 function mulberry32(seed: number): () => number {

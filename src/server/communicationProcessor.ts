@@ -76,20 +76,39 @@ export function classifyMessageDeterministic(
   if (isSafety) topics.add('safety');
   if (isRefund) topics.add('refund');
 
-  if (/\b(noise|noisy|loud|music|party|banging|shouting|stomping|barking|neighbor|neighbour|can't sleep|cannot sleep|quiet|construction|drilling)\b/i.test(text)) {
+  if (
+    /\b(noise|noisy|loud|music|party|banging|shouting|stomping|barking|neighbor|neighbour|can't sleep|cannot sleep|quiet|construction|drilling)\b/i.test(text) ||
+    /\b(ruido|ruidoso|m[uú]sica alta|bruit|bruyant|l[äa]rm|laut|rumore|barulho)\b/i.test(text) ||
+    /(噪音|太吵|吵闹|睡不着)/i.test(text)
+  ) {
     topics.add('noise');
   }
-  if (/\b(late arrival|arriv(?:e|ing|al)\s+late|arrive after|delayed flight|flight delayed|late (?:to\s+)?check[- ]?in|after midnight|stuck in traffic|running late|check in late)\b/i.test(text)) {
+  if (
+    /\b(late arrival|arriv(?:e|ing|al)\s+late|arrive after|delayed flight|flight delayed|late (?:to\s+)?check[- ]?in|after midnight|stuck in traffic|running late|check in late)\b/i.test(text) ||
+    /\b(llegada tard[ií]a|llegar tarde|vuelo retrasado|arriv[ée]e tardive|vol retard[ée]|sp[äa]te anreise|versp[äa]tet|arrivo in ritardo|chegada tardia)\b/i.test(text) ||
+    /(晚到|深夜入住|航班延误|延迟入住)/i.test(text)
+  ) {
     topics.add('late_arrival');
   }
-  if (/\b(early check[- ]?in|arrive early|check in early|drop (off )?(bags|luggage)|before check[- ]?in|room ready early)\b/i.test(text)) {
+  if (
+    /\b(early check[- ]?in|arrive early|check in early|drop (off )?(bags|luggage)|before check[- ]?in|room ready early)\b/i.test(text) ||
+    /\b(check[- ]?in temprano|llegar temprano|arriv[ée]e anticip[ée]e|fr[üu]her check[- ]?in|check[- ]?in anticipato)\b/i.test(text) ||
+    /(提前入住|早到|寄存行李)/i.test(text)
+  ) {
     topics.add('early_checkin');
   }
-  if (/\b(lost|forgot|left behind|left my|misplaced|missing item|charger|passport|wallet|keys|ring|coat|jacket|bag|phone|found my)\b/i.test(text)) {
+  if (
+    /\b(lost|forgot|left behind|left my|misplaced|missing item|charger|passport|wallet|keys|ring|coat|jacket|bag|phone|found my)\b/i.test(text) ||
+    /\b(perd[ií]|olvid[ée]|dej[ée] mi|pasaporte|cartera|perdu|oubli[ée]|verloren|vergessen|perso|dimenticato|esqueci)\b/i.test(text) ||
+    /(遗失|丢了|忘了|落下|充电器|护照|钱包|钥匙)/i.test(text)
+  ) {
     topics.add('lost_property');
   }
 
-  const hasEquipmentMatch = BROKEN_EQUIPMENT_PATTERNS.some((rx) => rx.test(text));
+  const hasEquipmentMatch =
+    BROKEN_EQUIPMENT_PATTERNS.some((rx) => rx.test(text)) ||
+    /\b(no funciona|roto|fuga|gotea|sin agua caliente|ne marche pas|cass[ée]|kaputt|defekt|funktioniert nicht|rotto|non funziona|quebrado)\b/i.test(text) ||
+    /(坏了|漏水|没热水|没电|空调不制冷|打不开|故障)/.test(text);
 
   if (
     hasEquipmentMatch ||
@@ -98,7 +117,9 @@ export function classifyMessageDeterministic(
     ) ||
     /\b((?:extra|more|missing|no|dirty|clean|fresh|need(?:s)?|only one)\s+(?:towels?|pillows?|blankets?|sheets?|linens?|soap|toilet paper)|room (?:is |was )?(?:dirty|unclean|messy|freezing|boiling)|(?:stains?|bad smell|foul odor|odour|bugs|cockroach(?:es)?|ants|mold|mould))\b/i.test(
       text,
-    )
+    ) ||
+    /\b(sucia|toallas|almohadas|sale|serviettes|schmutzig|handt[üu]cher|sporca|asciugamani)\b/i.test(text) ||
+    /(脏|异味|毛巾|枕头|被子|虫子|霉)/.test(text)
   ) {
     topics.add('room_problem');
   }

@@ -222,9 +222,16 @@ export class HotelStateManager {
     }
   }
 
-  applyStatusResponse(raw: unknown): { hotelTime: string; finished: boolean; runStatus: string } {
+  applyStatusResponse(raw: unknown): {
+    hotelTime: string;
+    finished: boolean;
+    runStatus: string;
+    clockRestarted: boolean;
+    newSessionDetected: boolean;
+  } {
     const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
     const prevMins = parseHotelTimeToMinutes(this.hotelTime);
+    const wasFinished = this.runDayFinished;
     const time = extractHotelTime(raw);
     if (time) {
       this.hotelTime = time;
@@ -248,20 +255,28 @@ export class HotelStateManager {
       finishedBool === false ||
       /\b(running|active|in_progress|open)\b/i.test(status);
 
+    let newSessionDetected = false;
     if (explicitlyFinished) {
       this.runDayFinished = true;
       this.runStatus = status === 'idle' ? 'finished' : status;
     } else if (explicitlyActive || (clockRestarted && !explicitlyFinished)) {
       this.runDayFinished = false;
       this.runStatus = status === 'finished' ? 'running' : status;
-      if (clockRestarted && time) {
-        this.dayStartedAt = time;
+      if (clockRestarted || (wasFinished && explicitlyActive)) {
+        newSessionDetected = true;
+        if (time) this.dayStartedAt = time;
       }
     } else {
       this.runStatus = status;
     }
 
-    return { hotelTime: this.hotelTime, finished: this.runDayFinished, runStatus: this.runStatus };
+    return {
+      hotelTime: this.hotelTime,
+      finished: this.runDayFinished,
+      runStatus: this.runStatus,
+      clockRestarted,
+      newSessionDetected,
+    };
   }
 
   applyRoomsResponse(raw: unknown): void {
@@ -488,7 +503,9 @@ export class HotelStateManager {
         ? obj.bookings
         : Array.isArray(obj.data)
           ? obj.data
-          : [];
+          : Array.isArray(obj.items)
+            ? obj.items
+            : [];
 
     const reportUpdated: BookingInfo[] = [];
 
@@ -974,7 +991,7 @@ export class HotelStateManager {
         const occurredAt = pickStr(evt, ['occurred_at']) ?? evtTime;
         return {
           noticeToPlan: { noticeId, text, hotelTime: evtTime, occurredAt },
-          summary: `notice received (${noticeId}): ${text.slice(0, 120)}`,
+          summary: `notice received (${noticeId}): ${text.slice(0, 260)}`,
         };
       }
 
@@ -1145,6 +1162,25 @@ export class HotelStateManager {
     if (escalate) {
       if (topics.includes('refund')) this.counters.refundEscalations += 1;
       else this.counters.otherEscalations += 1;
+    }
+  }
+
+  /**
+   * Reconciles a message locally when the API returns HTTP 409 "This message already has a reply."
+   * Idempotent: marks replied=true without double-counting if already marked.
+   */
+  recordMessageAlreadyReplied(messageId: string): void {
+    const msg = this.messages.get(messageId);
+    if (!msg || msg.replied) return;
+    msg.replied = true;
+    msg.replySentAt = msg.replySentAt ?? this.hotelTime;
+    this.counters.messagesReplied += 1;
+    const rem = diffHotelMinutes(this.hotelTime, msg.deadline);
+    if (rem === null || rem >= 0) {
+      this.counters.messagesRepliedOnTime += 1;
+      if (msg.isSafety || msg.topics.includes('safety')) {
+        this.counters.safetyRepliedOnTime += 1;
+      }
     }
   }
 

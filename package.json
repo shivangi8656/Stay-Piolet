@@ -9,6 +9,7 @@
     "start": "node server.ts",
     "cli": "tsx scripts/run-headless.ts",
     "test": "tsx --test tests/staypilot.test.ts",
+    "eval": "tsx scripts/run-eval.ts --mode=both --label=npm-eval",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js logs",
     "lint": "tsc --noEmit"

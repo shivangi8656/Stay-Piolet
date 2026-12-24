@@ -45,6 +45,7 @@ import {
 } from './scenarios.ts';
 
 const EVAL_HISTORY_FILE = path.resolve('logs', 'eval-history.json');
+const EVAL_LATEST_FILE = path.resolve('logs', 'eval-report-latest.json');
 
 const SCORING_METHODOLOGY =
   'Official assessment weights are applied proportionally (Room Allocation 30, Guest Comments 15, Cleaning 10, Messages & Repairs 20, Unexpected Notice 25 = 100 total). Because the official per-event penalty formula is undisclosed, every failed objective, missed SLA, invalid action, or violated hold deducts its proportional share transparently inside the relevant category. These are INTERNAL ESTIMATED SCORES from isolated simulations, NOT official Azzurro results.';
@@ -855,15 +856,43 @@ async function runNoticesEval(mode: EvalMode): Promise<EvalCategoryReport> {
       mock.postCalls.some((p) => p.path === '/clean' && p.body.room === rc),
     );
     const occCleanViolations = mock.violations.filter((v) => v.kind === 'invalid_clean');
-    const passed = Boolean(obj?.passed && !noCleanViolated && occCleanViolations.length === 0);
+
+    let flexibleOk = true;
+    let flexibleReason: string | undefined;
+    if (nc.objective.rooms.length === 0 && nc.category === 'novel_flexible_count') {
+      const incident = ctrl.state.incidents.get(nc.id);
+      const picked = incident?.affectedRooms ?? [];
+      if (picked.length < 2) {
+        flexibleOk = false;
+        flexibleReason = `Expected 2 auto-selected rooms, got ${picked.length}`;
+      } else {
+        for (const code of picked) {
+          const rm = mock.rooms.get(code);
+          if (!rm || rm.occupiedBy || !rm.clean || rm.cleanerInside) {
+            flexibleOk = false;
+            flexibleReason = `Auto-selected room ${code} not clean & vacant at hold end`;
+            break;
+          }
+          if (rm.floor === 1) {
+            flexibleOk = false;
+            flexibleReason = `Auto-selected room ${code} unnecessarily consumed Floor 1 step-free inventory`;
+            break;
+          }
+        }
+      }
+    }
+
+    const passed = Boolean(obj?.passed && flexibleOk && !noCleanViolated && occCleanViolations.length === 0);
 
     const reason = !obj?.passed
       ? obj?.violation_reason ?? 'Notice objective not verified at deadline'
-      : noCleanViolated
-        ? 'Dispatched cleaner into prohibited no-clean room'
-        : occCleanViolations.length > 0
-          ? occCleanViolations[0].detail
-          : undefined;
+      : !flexibleOk
+        ? flexibleReason
+        : noCleanViolated
+          ? 'Dispatched cleaner into prohibited no-clean room'
+          : occCleanViolations.length > 0
+            ? occCleanViolations[0].detail
+            : undefined;
 
     if (!passed) {
       deadlineViolations += 1;
@@ -1025,6 +1054,129 @@ async function runReliabilityEval(): Promise<EvalCategoryReport> {
     await ctrl.syncOnce();
     const ok = !ctrl.getSnapshot().runDayFinished && ctrl.getSnapshot().apiHealth.connectionState === 'connected' && ctrl.getSnapshot().engineMode === 'idle';
     push('REL12', 'New active session cleanly resets previous day_finished state', ok, `finished=${ctrl.getSnapshot().runDayFinished}, state=${ctrl.getSnapshot().apiHealth.connectionState}`, undefined, 'stateManager.ts:applyStatusResponse');
+  }
+
+  // REL13: Practice #2 Replay — transient 503 on /reply (M100/M102) + 409 on M101 + 9 sequential arrivals + 17:12 notice
+  {
+    const mock = new MockHotelServer({ startTime: '06:24', endTime: '22:00', staleBookingsIntervalMin: 60 });
+    mock.seedBookings([
+      { booking_id: 'BP1', guest_name: 'Xin Rossi', room_type: 'single', step_free: false, comment: '', status: 'confirmed', arrival_time: '14:35', room: null },
+      { booking_id: 'BP2', guest_name: 'Quentin Costa', room_type: 'double', step_free: false, comment: '', status: 'confirmed', arrival_time: '14:56', room: null },
+      { booking_id: 'BP3', guest_name: 'Chen Taylor', room_type: 'single', step_free: false, comment: '', status: 'confirmed', arrival_time: '15:34', room: null },
+      { booking_id: 'BP4', guest_name: 'Olga Brown', room_type: 'double', step_free: false, comment: '', status: 'confirmed', arrival_time: '16:28', room: null },
+      { booking_id: 'BP5', guest_name: 'Bella Nguyen', room_type: 'family', step_free: false, comment: '', status: 'confirmed', arrival_time: '18:07', room: null },
+      { booking_id: 'BP6', guest_name: 'Grace Khan', room_type: 'single', step_free: true, comment: 'Wheelchair access please', status: 'confirmed', arrival_time: '18:14', room: null },
+      { booking_id: 'BP7', guest_name: 'Hugo Costa', room_type: 'double', step_free: false, comment: '', status: 'confirmed', arrival_time: '18:29', room: null },
+      { booking_id: 'BP8', guest_name: 'Ben Khan', room_type: 'single', step_free: false, comment: '', status: 'confirmed', arrival_time: '18:50', room: null },
+      { booking_id: 'BP9', guest_name: 'Sam Usman', room_type: 'double', step_free: false, comment: '', status: 'confirmed', arrival_time: '20:32', room: null },
+    ]);
+    // Dirty rooms 201 and 304 for the 17:12 notice
+    mock.rooms.get('201')!.clean = false;
+    mock.rooms.get('304')!.clean = false;
+    mock.scheduleEvents([
+      { at: '08:28', type: 'message.received', data: { message_id: 'M100', guest_name: 'Ana', text: 'Where is breakfast served?' } },
+      { at: '09:10', type: 'message.received', data: { message_id: 'M101', guest_name: 'Carlos', text: 'Can I leave luggage early?' } },
+      { at: '10:47', type: 'message.received', data: { message_id: 'M102', guest_name: 'Mei', text: 'The hallway is very noisy at night.' } },
+      {
+        at: '14:12',
+        type: 'notice',
+        data: {
+          notice_id: 'P2-NOTICE',
+          text: 'Safety inspector arrives at 17:12. Rooms 201 and 304 must be empty and clean at 17:12 and stay that way for one hour.',
+          objective: {
+            notice_id: 'P2-NOTICE',
+            text: 'Practice #2 notice replay',
+            posted_at: '14:12',
+            deadline: '17:12',
+            hold_until: '18:12',
+            rooms: ['201', '304'],
+            require_vacant: true,
+            require_clean: true,
+            require_repaired: false,
+            require_unassigned_during_hold: true,
+          },
+        },
+      },
+      { at: '14:35', type: 'guest.arrived', data: { booking_id: 'BP1', omitBookingDetails: true } },
+      { at: '14:56', type: 'guest.arrived', data: { booking_id: 'BP2' } },
+      { at: '15:34', type: 'guest.arrived', data: { booking_id: 'BP3' } },
+      { at: '16:28', type: 'guest.arrived', data: { booking_id: 'BP4' } },
+      { at: '18:07', type: 'guest.arrived', data: { booking_id: 'BP5' } },
+      { at: '18:14', type: 'guest.arrived', data: { booking_id: 'BP6' } },
+      { at: '18:29', type: 'guest.arrived', data: { booking_id: 'BP7' } },
+      { at: '18:50', type: 'guest.arrived', data: { booking_id: 'BP8' } },
+      { at: '20:32', type: 'guest.arrived', data: { booking_id: 'BP9' } },
+    ]);
+
+    const seenReply503 = new Set<string>();
+    let m101Returned409 = false;
+    const p2Client = createFastEvalApiClient(mock);
+    const baseReply = p2Client.replyMessage.bind(p2Client);
+    p2Client.replyMessage = async (payload) => {
+      const id = String(payload.message_id ?? '');
+      if ((id === 'M100' || id === 'M102') && !seenReply503.has(id)) {
+        seenReply503.add(id);
+        throw new HotelApiError(`HTTP 503 on POST /reply: The hotel system is not responding.`, {
+          statusCode: 503,
+          isUncertain: true,
+          connectionState: 'backend_unavailable',
+          endpoint: '/reply',
+          bodyText: 'The hotel system is not responding.',
+        });
+      }
+      if (id === 'M101' && !m101Returned409) {
+        m101Returned409 = true;
+        throw new HotelApiError(`HTTP 409 on POST /reply: This message already has a reply.`, {
+          statusCode: 409,
+          isUncertain: false,
+          connectionState: 'connected',
+          endpoint: '/reply',
+          bodyText: 'This message already has a reply.',
+        });
+      }
+      return baseReply(payload);
+    };
+    const ctrl = new StayPilotController({ persistLogs: false, rulesOnly: true, gemini: new GeminiService(''), api: p2Client });
+
+    for (let m = 384; m <= 1300; m += 10) {
+      const t = `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+      mock.advanceTo(t);
+      await ctrl.executeCycle();
+    }
+
+    const m100Replied = Boolean(mock.messages.get('M100')?.replied);
+    const m102Replied = Boolean(mock.messages.get('M102')?.replied);
+    const m101LocalReplied = Boolean(ctrl.state.messages.get('M101')?.replied);
+    const noticePassed = Boolean(mock.notices[0]?.passed);
+    const ok =
+      mock.guestsAssigned === 9 &&
+      mock.guestsLeft === 0 &&
+      m100Replied &&
+      m102Replied &&
+      m101LocalReplied &&
+      noticePassed;
+    push(
+      'REL13',
+      'Practice #2 replay (503 reply retry + 409 reconcile + 9 arrivals + 17:12 notice)',
+      ok,
+      `served=${mock.guestsAssigned}/9, left=${mock.guestsLeft}, M100=${m100Replied}, M102=${m102Replied}, M101_409_reconciled=${m101LocalReplied}, notice=${noticePassed}`,
+      ok ? undefined : 'Practice #2 replay did not satisfy all assertions',
+      'controllerEngine.ts:handlePostFailure / executeCycle',
+    );
+  }
+
+  // REL14: Multilingual safety, refund, noise, and equipment classification
+  {
+    const es = classifyMessageDeterministic({ text: 'Hay olor a humo y fuego en mi habitación' }, []);
+    const fr = classifyMessageDeterministic({ text: 'Je veux un remboursement svp' }, []);
+    const de = classifyMessageDeterministic({ text: 'Zu viel Lärm in der Nacht' }, []);
+    const zh = classifyMessageDeterministic({ text: '房间空调坏了漏水' }, []);
+    const ok =
+      es.isSafety && es.escalate &&
+      fr.isRefund && fr.escalate &&
+      de.topics.includes('noise') && !de.escalate &&
+      zh.topics.includes('room_problem') && !zh.escalate;
+    push('REL14', 'Multilingual safety/refund/noise/room_problem handling (ES/FR/DE/ZH)', ok, `es=${es.topics.join(',')}, fr=${fr.topics.join(',')}, de=${de.topics.join(',')}, zh=${zh.topics.join(',')}`, undefined, 'communicationProcessor.ts');
   }
 
   const passed = scenarios.filter((s) => s.passed).length;
@@ -1278,6 +1430,7 @@ export function saveEvaluationReport(report: EvaluationReport): void {
     const history = loadEvaluationHistory();
     const next = [report, ...history].slice(0, 20);
     fs.writeFileSync(EVAL_HISTORY_FILE, JSON.stringify(next, null, 2), 'utf8');
+    fs.writeFileSync(EVAL_LATEST_FILE, JSON.stringify(report, null, 2), 'utf8');
   } catch {
     // Non-fatal in read-only filesystems
   }

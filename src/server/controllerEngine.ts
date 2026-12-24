@@ -66,8 +66,13 @@ export class StayPilotController {
   // Mutex serializing room-mutating API calls (assign, clean, repair) so they cannot race on the same room
   private roomMutationChain: Promise<void> = Promise.resolve();
   private lastFreshRoomsCheckWallMs = 0;
-  // Messages whose POST /reply returned an uncertain outcome (timeout/5xx) and must NOT be blindly retried
+  private lastBookingsRefreshAttemptWallMs = 0;
+  private roomsRefreshInFlight: Promise<void> | null = null;
+  private readonly lastWaitingBlockerLogged = new Map<string, string>();
+  // Messages whose POST /reply returned an ambiguous outcome (timeout/502/504/exhausted 503) and must NOT be blindly retried
   private readonly uncertainReplyMessageIds = new Set<string>();
+  // Bounded retry counter for explicit HTTP 503 ("hotel system is not responding") on POST /reply
+  private readonly replyRetryCounts = new Map<string, number>();
 
   constructor(opts?: {
     config?: ServerConfig;
@@ -193,6 +198,10 @@ export class StayPilotController {
     try {
       const statusRaw = await this.api.getStatus();
       const statusRes = this.state.applyStatusResponse(statusRaw);
+      if (statusRes.newSessionDetected) {
+        this.resetForNewSession(`New hotel day detected at ${statusRes.hotelTime} (previous state cleared cleanly).`);
+        this.state.applyStatusResponse(statusRaw);
+      }
       if (statusRes.finished) {
         detectedDayFinished = true;
       }
@@ -341,11 +350,11 @@ export class StayPilotController {
     return { ok: true, message: reason };
   }
 
-  resetSession(): ManualActionResult {
-    this.stop('Session state reset by operator');
+  private resetForNewSession(reason: string): void {
     this.eventSync.reset();
     this.state.reset();
     this.lastBookingsSyncWallMs = 0;
+    this.lastBookingsRefreshAttemptWallMs = 0;
     this.lastRoomsSyncWallMs = 0;
     this.lastRoomsSyncHotelTime = '--:--';
     this.lastEventPollAt = undefined;
@@ -353,16 +362,24 @@ export class StayPilotController {
     this.lastRecommendedAllocations = [];
     this.enrichmentInFlight.clear();
     this.uncertainReplyMessageIds.clear();
+    this.replyRetryCounts.clear();
+    this.lastWaitingBlockerLogged.clear();
     this.lastFreshRoomsCheckWallMs = 0;
-    this.engineMode = 'idle';
+    this.roomsRefreshInFlight = null;
     this.logger.log({
-      hotelTime: '--:--',
+      hotelTime: this.state.hotelTime,
       category: 'engine',
-      action: 'Session reset',
-      source: 'manual',
+      action: 'New session state isolated',
+      source: 'system',
       status: 'info',
-      reason: 'Cleared local synchronized hotel state and reset event cursor to 0.',
+      reason,
     });
+  }
+
+  resetSession(): ManualActionResult {
+    this.stop('Session state reset by operator');
+    this.resetForNewSession('Cleared local synchronized hotel state and reset event cursor to 0.');
+    this.engineMode = 'idle';
     this.emit();
     return { ok: true, message: 'Local StayPilot session reset (cursor back to 0).' };
   }
@@ -401,10 +418,40 @@ export class StayPilotController {
 
   /**
    * Executes one full observe -> reconcile -> prioritize -> validate -> act cycle.
+   * Each phase is isolated so a transient error in one phase never starves other tasks.
    * Exposed publicly so automated tests can deterministically step the engine!
    */
   async executeCycle(): Promise<void> {
-    await this.reconcileState(false);
+    let abortCycle = false;
+    const runPhase = async (phase: string, fn: () => Promise<void>) => {
+      if (abortCycle || this.state.runDayFinished) return;
+      try {
+        await fn();
+      } catch (err) {
+        if (err instanceof HotelApiError) {
+          if (err.connectionState === 'day_finished') {
+            this.state.runDayFinished = true;
+            abortCycle = true;
+            return;
+          }
+          if (err.connectionState === 'no_active_day' || err.connectionState === 'auth_failed') {
+            abortCycle = true;
+            return;
+          }
+        }
+        const msg = sanitizeErrorMessage(err, [this.config.hotelApiKey]);
+        this.logger.log({
+          hotelTime: this.state.hotelTime,
+          category: 'api_error',
+          action: `Cycle phase ${phase} error (continuing)`,
+          source: 'system',
+          status: 'warning',
+          reason: msg,
+        });
+      }
+    };
+
+    await runPhase('reconcileState', () => this.reconcileState(false));
 
     if (this.state.runDayFinished) {
       this.engineMode = 'finished';
@@ -423,26 +470,26 @@ export class StayPilotController {
       return;
     }
 
-    await this.pollEventsAndEnrich();
+    await runPhase('pollEventsAndEnrich', () => this.pollEventsAndEnrich());
 
     // Execute prioritized tasks strictly according to deadlines, safety, and capacity
     // 1. Safety-critical guest replies (30m SLA)
-    await this.processPendingReplies({ safetyOnly: true });
+    await runPhase('safetyReplies', () => this.processPendingReplies({ safetyOnly: true }));
 
     // 2. Active incident notice actions (validated restrictions, repairs, cleans)
-    await this.executeIncidentPlans();
+    await runPhase('incidentPlans', () => this.executeIncidentPlans());
 
     // 3. Predictive collective room allocation for waiting arrived guests (30m SLA)
-    await this.processRoomAllocations();
+    await runPhase('roomAllocations', () => this.processRoomAllocations());
 
     // 4. Maintenance scheduling (1 repair person, 45m, 2h SLA — safety first)
-    await this.processMaintenanceQueue();
+    await runPhase('maintenanceQueue', () => this.processMaintenanceQueue());
 
     // 5. Deadline-based housekeeping scheduling (2 cleaners, 30m, 4h SLA)
-    await this.processHousekeepingQueue();
+    await runPhase('housekeepingQueue', () => this.processHousekeepingQueue());
 
     // 6. Normal guest replies (2h SLA)
-    await this.processPendingReplies({ safetyOnly: false });
+    await runPhase('normalReplies', () => this.processPendingReplies({ safetyOnly: false }));
   }
 
   private async withRoomMutationLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -464,15 +511,25 @@ export class StayPilotController {
     const hotelTimeChanged =
       this.state.hotelTime !== '--:--' && this.state.hotelTime !== this.lastRoomsSyncHotelTime;
     if (!hotelTimeChanged && nowWall - this.lastFreshRoomsCheckWallMs < maxAgeMs) return;
-    try {
-      const roomsRaw = await this.api.getRooms();
-      this.state.applyRoomsResponse(roomsRaw);
-      this.lastRoomsSyncWallMs = nowWall;
-      this.lastRoomsSyncHotelTime = this.state.hotelTime;
-      this.lastFreshRoomsCheckWallMs = nowWall;
-    } catch {
-      // Keep last known authoritative snapshot if transient GET fails
+    if (this.roomsRefreshInFlight) {
+      await this.roomsRefreshInFlight;
+      return;
     }
+    this.roomsRefreshInFlight = (async () => {
+      try {
+        const roomsRaw = await this.api.getRooms();
+        this.state.applyRoomsResponse(roomsRaw);
+        const doneWall = Date.now();
+        this.lastRoomsSyncWallMs = doneWall;
+        this.lastRoomsSyncHotelTime = this.state.hotelTime;
+        this.lastFreshRoomsCheckWallMs = doneWall;
+      } catch {
+        // Keep last known authoritative snapshot if transient GET fails
+      } finally {
+        this.roomsRefreshInFlight = null;
+      }
+    })();
+    await this.roomsRefreshInFlight;
   }
 
   private getNoticeDeadlinesByRoom(): Map<string, string> {
@@ -502,7 +559,11 @@ export class StayPilotController {
   private async reconcileState(forceAll: boolean): Promise<void> {
     try {
       const statusRaw = await this.api.getStatus();
-      this.state.applyStatusResponse(statusRaw);
+      const statusRes = this.state.applyStatusResponse(statusRaw);
+      if (statusRes.newSessionDetected) {
+        this.resetForNewSession(`New hotel day detected at ${statusRes.hotelTime} (previous state cleared cleanly).`);
+        this.state.applyStatusResponse(statusRaw);
+      }
     } catch (err) {
       if (err instanceof HotelApiError && err.connectionState === 'day_finished') {
         this.state.runDayFinished = true;
@@ -588,8 +649,11 @@ export class StayPilotController {
       if (result.noticeToPlan) noticesToPlan.push(result.noticeToPlan);
     }
 
-    // If an arrived/changed booking lacks room_type or guest_name, fetch GET /bookings immediately before assigning!
-    if (needsBookingsRefresh) {
+    // If an arrived/changed booking lacks room_type or guest_name, fetch GET /bookings with bounded cooldown
+    // so stale hourly reports don't burn rate-limit budget or block other valid guests.
+    const nowWall = Date.now();
+    if (needsBookingsRefresh && nowWall - this.lastBookingsRefreshAttemptWallMs >= 8_000) {
+      this.lastBookingsRefreshAttemptWallMs = nowWall;
       try {
         const bookingsRaw = await this.api.getBookings();
         this.state.applyBookingsReport(bookingsRaw);
@@ -597,7 +661,7 @@ export class StayPilotController {
         this.lastReportSyncAt = new Date().toISOString();
         this.api.recordReconciliation();
       } catch {
-        // Retry next cycle; validateAssignAction will guard unknown room_type!
+        // Retry next cooldown window; validateAssignAction will guard unknown room_type!
       }
     }
 
@@ -1012,6 +1076,34 @@ export class StayPilotController {
     for (const decision of decisions) {
       await this.performAssign(decision.bookingId, decision.room, decision.reason, 'rule', false);
     }
+
+    // Log structured blocker diagnostics for any arrived guest still waiting unassigned
+    const assignedIds = new Set(decisions.map((d) => d.bookingId));
+    const allRooms = Array.from(this.state.rooms.values());
+    for (const b of waiting) {
+      if (b.assignedRoom || assignedIds.has(b.bookingId)) {
+        this.lastWaitingBlockerLogged.delete(b.bookingId);
+        continue;
+      }
+      let blocker = 'no_clean_matching_room';
+      if (!b.roomTypeKnown) {
+        blocker = 'room_type_unknown_awaiting_bookings_report';
+      } else if (b.stepFree || b.preferences.mandatory.stepFree) {
+        const f1Clean = allRooms.some((r) => r.floor === 1 && !r.occupied && !r.dirty && !r.cleaning && !r.repairing && !r.blocked);
+        if (!f1Clean) blocker = 'step_free_floor1_no_clean_room';
+      }
+      if (this.lastWaitingBlockerLogged.get(b.bookingId) !== blocker) {
+        this.lastWaitingBlockerLogged.set(b.bookingId, blocker);
+        this.logger.log({
+          hotelTime: this.state.hotelTime,
+          category: 'validation',
+          action: `Waiting guest unassigned: ${b.guestName} (${b.bookingId})`,
+          source: 'system',
+          status: 'warning',
+          reason: `Blocker=${blocker} · minType=${b.effectiveMinRoomType ?? b.requestedRoomType} · stepFree=${b.stepFree}`,
+        });
+      }
+    }
   }
 
   private async processMaintenanceQueue(): Promise<void> {
@@ -1365,6 +1457,8 @@ export class StayPilotController {
         topics: finalTopics,
         escalate: finalEscalate,
       });
+      this.replyRetryCounts.delete(messageId);
+      this.uncertainReplyMessageIds.delete(messageId);
       this.state.recordReplySent(messageId, text.trim(), finalTopics, finalEscalate, source);
       this.logger.log({
         hotelTime: this.state.hotelTime,
@@ -1411,6 +1505,30 @@ export class StayPilotController {
     uncertainReplyMessageId?: string,
   ): Promise<ManualActionResult> {
     const cleanMsg = sanitizeErrorMessage(err, [this.config.hotelApiKey]);
+
+    // Reconcile server-enforced reply-once HTTP 409 ("This message already has a reply.") cleanly
+    if (
+      category === 'reply' &&
+      uncertainReplyMessageId &&
+      err instanceof HotelApiError &&
+      err.statusCode === 409 &&
+      /already has a reply|already replied/i.test(err.bodyText ?? cleanMsg)
+    ) {
+      this.state.recordMessageAlreadyReplied(uncertainReplyMessageId);
+      this.replyRetryCounts.delete(uncertainReplyMessageId);
+      this.uncertainReplyMessageIds.delete(uncertainReplyMessageId);
+      this.logger.log({
+        hotelTime: this.state.hotelTime,
+        category: 'reconcile',
+        action: `Confirmed already replied: ${actionLabel}`,
+        source: 'system',
+        status: 'success',
+        reason: 'API returned HTTP 409 confirming this message already has a reply; marked replied locally to avoid duplicate attempts.',
+      });
+      this.emit();
+      return { ok: true, message: `${actionLabel} already answered on server; reconciled locally.` };
+    }
+
     const isUncertain = err instanceof HotelApiError && (err.isTimeout || err.isUncertain);
 
     if (isUncertain) {
@@ -1425,6 +1543,10 @@ export class StayPilotController {
       try {
         const applied = await verifyApplied();
         if (applied) {
+          if (category === 'reply' && uncertainReplyMessageId) {
+            this.replyRetryCounts.delete(uncertainReplyMessageId);
+            this.uncertainReplyMessageIds.delete(uncertainReplyMessageId);
+          }
           this.logger.log({
             hotelTime: this.state.hotelTime,
             category: 'reconcile',
@@ -1441,6 +1563,25 @@ export class StayPilotController {
       }
 
       if (category === 'reply' && uncertainReplyMessageId) {
+        const isExplicitTransient503 =
+          err instanceof HotelApiError && !err.isTimeout && err.statusCode === 503;
+        if (isExplicitTransient503) {
+          const attempts = (this.replyRetryCounts.get(uncertainReplyMessageId) ?? 0) + 1;
+          this.replyRetryCounts.set(uncertainReplyMessageId, attempts);
+          if (attempts < 3) {
+            const msg = `Transient HTTP 503 on POST /reply for ${uncertainReplyMessageId} (attempt ${attempts}/3); will retry on next cycle (${cleanMsg}).`;
+            this.logger.log({
+              hotelTime: this.state.hotelTime,
+              category: 'reconcile',
+              action: `Scheduled reply retry (${attempts}/3): ${actionLabel}`,
+              source: 'system',
+              status: 'warning',
+              reason: msg,
+            });
+            this.emit();
+            return { ok: false, message: msg };
+          }
+        }
         this.uncertainReplyMessageIds.add(uncertainReplyMessageId);
         const msg = `Uncertain POST /reply for ${uncertainReplyMessageId}: blind retry halted to obey reply-once rule (${cleanMsg}).`;
         this.logger.log({

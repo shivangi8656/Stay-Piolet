@@ -1054,3 +1054,294 @@ test('TEST 22: HTTP 410 reports day_finished (not disconnected), stops cleanly, 
   await assert.rejects(() => netClient.getStatus());
   assert.equal(netClient.getHealthStats().connectionState, 'network_error');
 });
+
+test('TEST 23: HTTP 503 on POST /reply ("The hotel system is not responding.") retries across cycles and succeeds', async () => {
+  let replyAttempts = 0;
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url, init) => {
+        if (init?.method === 'POST' && url.endsWith('/reply')) {
+          replyAttempts += 1;
+          if (replyAttempts === 1) {
+            return makeJsonResponse({ error: 'The hotel system is not responding.' }, 503);
+          }
+          return makeJsonResponse({ ok: true });
+        }
+        if (url.endsWith('/status')) return makeJsonResponse({ hotel_time: '08:30', status: 'running' });
+        if (url.endsWith('/rooms')) return makeJsonResponse({ rooms: [] });
+        if (url.endsWith('/bookings')) return makeJsonResponse({ bookings: [] });
+        return makeJsonResponse({ events: [], next_cursor: 0 });
+      },
+    }),
+  });
+
+  controller.state.applyEvent({
+    id: 1,
+    type: 'message.received',
+    hotel_time: '08:28',
+    data: { message_id: 'M100', guest_name: 'Ana', text: 'Where is breakfast served?' },
+  });
+
+  await controller.executeCycle();
+  assert.equal(replyAttempts, 1);
+  assert.equal(controller.state.messages.get('M100')?.replied, false, 'Should stay unreplied after first 503');
+
+  // Next cycle MUST retry and succeed (fixing Practice #2 permanent block!)
+  await controller.executeCycle();
+  assert.equal(replyAttempts, 2);
+  assert.equal(controller.state.messages.get('M100')?.replied, true, 'Should succeed on second attempt after 503 recovery');
+});
+
+test('TEST 24: HTTP 503 exhausting 3 attempts on POST /reply halts further automatic retries', async () => {
+  let replyAttempts = 0;
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url, init) => {
+        if (init?.method === 'POST' && url.endsWith('/reply')) {
+          replyAttempts += 1;
+          return makeJsonResponse({ error: 'The hotel system is not responding.' }, 503);
+        }
+        if (url.endsWith('/status')) return makeJsonResponse({ hotel_time: '09:00', status: 'running' });
+        if (url.endsWith('/rooms')) return makeJsonResponse({ rooms: [] });
+        if (url.endsWith('/bookings')) return makeJsonResponse({ bookings: [] });
+        return makeJsonResponse({ events: [], next_cursor: 0 });
+      },
+    }),
+  });
+
+  controller.state.applyEvent({
+    id: 1,
+    type: 'message.received',
+    hotel_time: '08:55',
+    data: { message_id: 'M-PERSIST-503', guest_name: 'Bo', text: 'What time is checkout?' },
+  });
+
+  for (let i = 0; i < 5; i += 1) {
+    await controller.executeCycle();
+  }
+  assert.equal(replyAttempts, 3, 'Must cap 503 retries at 3 attempts');
+});
+
+test('TEST 25: HTTP 409 "already has a reply" reconciles locally and keeps connectionState connected', async () => {
+  let replyAttempts = 0;
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url, init) => {
+        if (init?.method === 'POST' && url.endsWith('/reply')) {
+          replyAttempts += 1;
+          return makeJsonResponse({ error: 'This message already has a reply.' }, 409);
+        }
+        if (url.endsWith('/status')) return makeJsonResponse({ hotel_time: '11:55', status: 'running' });
+        if (url.endsWith('/rooms')) return makeJsonResponse({ rooms: [] });
+        if (url.endsWith('/bookings')) return makeJsonResponse({ bookings: [] });
+        return makeJsonResponse({ events: [], next_cursor: 0 });
+      },
+    }),
+  });
+
+  controller.state.applyEvent({
+    id: 1,
+    type: 'message.received',
+    hotel_time: '10:00',
+    data: { message_id: 'M101', guest_name: 'Carlos', text: 'Can I leave luggage?' },
+  });
+
+  const res = await controller.performReply('M101', 'Yes, front desk can note luggage inquiries.', ['early_checkin'], false, 'manual', 'Test');
+  assert.equal(res.ok, true);
+  assert.equal(controller.state.messages.get('M101')?.replied, true);
+  assert.equal(controller.api.getHealthStats().connectionState, 'connected', 'Domain 409 must NOT report no_active_day');
+
+  // Subsequent cycles must NOT send duplicate replies
+  await controller.executeCycle();
+  assert.equal(replyAttempts, 1);
+});
+
+test('TEST 26: Clock restart / new active day resets stale session state without restarting server', async () => {
+  let clock = '22:00';
+  let status = 'finished';
+  let events: Array<Record<string, unknown>> = [
+    { id: 1, type: 'message.received', hotel_time: '10:00', data: { message_id: 'M100', text: 'Old day message' } },
+  ];
+
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url) => {
+        if (url.endsWith('/status')) return makeJsonResponse({ hotel_time: clock, status, finished: status === 'finished' });
+        if (url.endsWith('/rooms')) return makeJsonResponse({ hotel_time: clock, rooms: allRoomCodes().map((r) => ({ room: r, occupied_by: null, clean: true, cleaner_inside: false })) });
+        if (url.endsWith('/bookings')) return makeJsonResponse({ hotel_time: clock, bookings: [] });
+        if (url.includes('/events')) return makeJsonResponse({ events, next_cursor: events.length });
+        return makeJsonResponse({});
+      },
+    }),
+  });
+
+  // Session 1
+  controller.state.applyStatusResponse({ hotel_time: '22:00', status: 'finished', finished: true });
+  controller.state.applyEvent({ id: 1, type: 'message.received', hotel_time: '10:00', data: { message_id: 'M100', text: 'Old' } });
+  controller.state.recordReplySent('M100', 'Old reply', ['question'], false, 'rule');
+  controller.state.blockRoomForIncident('101', 'Old notice');
+  assert.equal(controller.state.messages.get('M100')?.replied, true);
+
+  // Session 2 starts on backend without server restart
+  clock = '06:24';
+  status = 'running';
+  events = [{ id: 1, type: 'message.received', hotel_time: '06:24', data: { message_id: 'M100', text: 'Fresh day message' } }];
+
+  const syncRes = await controller.syncOnce();
+  assert.equal(syncRes.ok, true);
+  assert.equal(controller.state.hotelTime, '06:24');
+  assert.equal(controller.state.rooms.get('101')?.blocked, false, 'Old notice room block must be cleared');
+  assert.equal(controller.state.messages.get('M100')?.text, 'Fresh day message', 'Fresh session must ingest ID 1 cleanly');
+  assert.equal(controller.state.messages.get('M100')?.replied, false, 'Fresh M100 must NOT inherit old replied=true');
+  assert.equal(controller.getSnapshot().engineMode, 'idle', 'New session sync must never auto-start automation');
+});
+
+test('TEST 27: Novel notice asking for "any two empty clean rooms" picks feasible rooms without hardcoded codes', () => {
+  const state = makeLiveReadyState('15:00');
+  state.applyRoomsResponse({
+    hotel_time: '15:00',
+    rooms: allRoomCodes().map((room) => ({
+      room,
+      occupied_by: room === '201' || room === '202' ? `B-${room}` : null,
+      clean: room !== '301',
+      cleaner_inside: false,
+    })),
+  });
+
+  const incident = analyzeNoticeDeterministic({
+    noticeId: 'N-FLEX',
+    text: 'VIP delegation needs any two empty clean rooms at 17:00 and held for one hour.',
+    hotelTime: '15:00',
+    rooms: Array.from(state.rooms.values()),
+    bookings: [],
+  });
+
+  assert.equal(incident.affectedRooms.length, 2, 'Should auto-select exactly 2 rooms');
+  assert.equal(incident.holdUntil, '18:00');
+  for (const code of incident.affectedRooms) {
+    const rm = state.rooms.get(code)!;
+    assert.equal(rm.occupied, false, `Picked room ${code} must be unoccupied`);
+    assert.equal(rm.dirty, false, `Picked room ${code} must be clean`);
+    assert.notEqual(rm.floor, 1, 'Should preserve Floor 1 step-free rooms when non-Floor-1 rooms exist');
+  }
+});
+
+test('TEST 28: One unresolved booking (unknown room_type) never blocks another valid arrival', async () => {
+  const assigned: Array<{ booking_id: string; room: string }> = [];
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url, init) => {
+        if (init?.method === 'POST' && url.endsWith('/assign')) {
+          assigned.push(JSON.parse(String(init.body)));
+          return makeJsonResponse({ ok: true });
+        }
+        if (url.endsWith('/status')) return makeJsonResponse({ hotel_time: '14:00', status: 'running' });
+        if (url.endsWith('/rooms')) return makeJsonResponse({ hotel_time: '14:00', rooms: allRoomCodes().map((r) => ({ room: r, occupied_by: null, clean: true, cleaner_inside: false })) });
+        if (url.endsWith('/bookings')) return makeJsonResponse({ hotel_time: '14:00', bookings: [] });
+        return makeJsonResponse({ events: [], next_cursor: 0 });
+      },
+    }),
+  });
+
+  controller.state.applyRoomsResponse({
+    hotel_time: '14:00',
+    rooms: allRoomCodes().map((r) => ({ room: r, occupied_by: null, clean: true, cleaner_inside: false })),
+  });
+  controller.state.applyEvent({ id: 1, type: 'guest.arrived', hotel_time: '14:00', data: { booking_id: 'B-UNK' } });
+  controller.state.applyEvent({ id: 2, type: 'guest.arrived', hotel_time: '14:00', data: { booking_id: 'B-OK', guest_name: 'Maya', room_type: 'double' } });
+
+  await controller.executeCycle();
+  assert.equal(assigned.length, 1);
+  assert.equal(assigned[0].booking_id, 'B-OK', 'Valid booking must be assigned even while B-UNK waits for room_type');
+  assert.equal(controller.state.bookings.get('B-UNK')?.assignedRoom, undefined);
+});
+
+test('TEST 29: executeCycle isolates phase errors so one failing step never starves remaining tasks', async () => {
+  let replied = false;
+  const controller = new StayPilotController({
+    persistLogs: false,
+    rulesOnly: true,
+    gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1',
+      apiKey: 'test-key',
+      rps: 4,
+      fetchFn: async (url, init) => {
+        if (url.includes('/events')) return makeJsonResponse({ error: 'Temporary events glitch' }, 503);
+        if (init?.method === 'POST' && url.endsWith('/reply')) {
+          replied = true;
+          return makeJsonResponse({ ok: true });
+        }
+        if (url.endsWith('/status')) return makeJsonResponse({ hotel_time: '12:00', status: 'running' });
+        if (url.endsWith('/rooms')) return makeJsonResponse({ hotel_time: '12:00', rooms: [] });
+        if (url.endsWith('/bookings')) return makeJsonResponse({ hotel_time: '12:00', bookings: [] });
+        return makeJsonResponse({});
+      },
+    }),
+  });
+
+  controller.state.applyEvent({
+    id: 1,
+    type: 'message.received',
+    hotel_time: '11:58',
+    data: { message_id: 'M-ISO', guest_name: 'Leo', text: 'I smell smoke near the stairs!' },
+  });
+
+  await controller.executeCycle();
+  assert.equal(replied, true, 'Safety reply must still fire even when /events returns 503');
+});
+
+test('TEST 30: Multilingual guest messages classify topics and escalate safety/refund properly', () => {
+  const esSafety = classifyMessageDeterministic({ text: 'Hay olor a humo y emergencia en la habitación 202' }, []);
+  assert.equal(esSafety.isSafety, true);
+  assert.equal(esSafety.escalate, true);
+  assert.ok(esSafety.topics.includes('safety'));
+
+  const frRefund = classifyMessageDeterministic({ text: 'Je demande un remboursement complet pour la nuit' }, []);
+  assert.equal(frRefund.isRefund, true);
+  assert.equal(frRefund.escalate, true);
+  assert.ok(frRefund.topics.includes('refund'));
+
+  const deNoise = classifyMessageDeterministic({ text: 'Es ist sehr laut im Flur, zu viel Lärm' }, []);
+  assert.ok(deNoise.topics.includes('noise'));
+  assert.equal(deNoise.escalate, false);
+
+  const zhEquip = classifyMessageDeterministic({ text: '房间303空调坏了，漏水严重' }, []);
+  assert.ok(zhEquip.topics.includes('room_problem'));
+  assert.equal(zhEquip.escalate, false);
+
+  const zhSafety = classifyMessageDeterministic({ text: '走廊有烟雾着火了，请赶紧处理！' }, []);
+  assert.equal(zhSafety.isSafety, true);
+  assert.equal(zhSafety.escalate, true);
+});
+
