@@ -92,13 +92,30 @@ export function parsePreferencesDeterministic(
     }
   }
 
+  // Represent explicit bounds with the same hard exclusions used by the validator.
+  const floorRef = String.raw`(?:floor\s*[1-4]\b|(?:first|second|third|fourth|[1-4](?:st|nd|rd|th)?)\s+floor\b)`;
+  const boundPattern = new RegExp(
+    String.raw`(?:(at least|no lower than|not below|at most|no higher than|not above)\s+(?:the\s+)?(${floorRef})|(${floorRef})\s+or\s+(higher|above|lower|below)\b)`, 'gi',
+  );
+  const bounds = [...raw.matchAll(boundPattern)];
+  for (const [, prefix, prefixFloor, suffixFloor, suffix] of bounds) {
+    const ref = (prefixFloor ?? suffixFloor).toLowerCase();
+    const floor = Number(ref.match(/[1-4]/)?.[0] ??
+      (['first', 'second', 'third', 'fourth'].findIndex((word) => ref.startsWith(word)) + 1));
+    const minimum = /^(at least|no lower than|not below|higher|above)$/i.test(prefix ?? suffix);
+    for (let candidate = 1; candidate <= 4; candidate += 1) {
+      if (minimum ? candidate < floor : candidate > floor) excludedFloors.push(candidate);
+    }
+    mandatoryNotes.push(`Requires Floor ${floor} or ${minimum ? 'higher' : 'lower'}`);
+  }
+
   // Required exact floor vs preferred floor
   let requiredFloor: number | undefined;
   let preferredFloor: number | undefined;
 
   const mandatoryFloorRx = /\b(must be|only|require[sd]?|need[s]?|essential)\b[^.]{0,30}\b(?:floor\s*([1-4])|([1-4])(?:st|nd|rd|th)\s*floor)\b/i;
   const mfMatch = mandatoryFloorRx.exec(raw);
-  if (mfMatch) {
+  if (mfMatch && bounds.length === 0) {
     const f = Number.parseInt(mfMatch[2] || mfMatch[3], 10);
     if (f >= 1 && f <= 4) {
       requiredFloor = f;
@@ -108,7 +125,7 @@ export function parsePreferencesDeterministic(
 
   const prefFloorRx = /\b(?:floor\s*([1-4])|([1-4])(?:st|nd|rd|th)\s*floor)\b/i;
   const pfMatch = prefFloorRx.exec(raw);
-  if (pfMatch && !requiredFloor) {
+  if (pfMatch && !requiredFloor && bounds.length === 0) {
     const f = Number.parseInt(pfMatch[1] || pfMatch[2], 10);
     if (f >= 1 && f <= 4) {
       const idx = pfMatch.index;
@@ -135,7 +152,7 @@ export function parsePreferencesDeterministic(
   }
 
   // High floor / top floor / quiet / lift preferences
-  const preferHighFloor = /\b(high(?:er)? floor|top floor|upper floor|good view|city view|above street|above the noise)\b/i.test(raw);
+  const preferHighFloor = /\b(high(?:er)? floor|top floor|upper floor|good view|city view|above street|above the noise|street noise (?:keeps|kept|makes))\b/i.test(raw);
   if (preferHighFloor) flexibleNotes.push('Prefers high floor');
 
   const preferLowFloor = /\b(low(?:er)? floor|ground floor|near lobby|close to lobby)\b/i.test(raw);
@@ -235,7 +252,7 @@ export function parsePreferencesDeterministic(
     mandatory: {
       stepFree,
       minRoomType,
-      requiredFloor: stepFree ? 1 : requiredFloor,
+      requiredFloor: requiredFloor ?? (stepFree ? 1 : undefined),
       excludedFloors: Array.from(new Set(excludedFloors)),
       excludedRooms: Array.from(new Set(excludedRooms)),
       notes: mandatoryNotes,
@@ -303,9 +320,10 @@ export async function parsePreferencesHybrid(
   }
 
   // Strictly validate AI output against real hotel facts & keep rule-detected safety/step_free flags
-  const stepFree = base.mandatory.stepFree || Boolean(aiResult.mandatoryStepFree);
+  const explicitFloor = base.mandatory.requiredFloor !== undefined || base.mandatory.excludedFloors.length > 0;
+  const stepFree = base.mandatory.stepFree || (!explicitFloor && aiResult.mandatoryStepFree === true);
   const excludedFloors = new Set(base.mandatory.excludedFloors);
-  if (Array.isArray(aiResult.excludedFloors)) {
+  if (!explicitFloor && Array.isArray(aiResult.excludedFloors)) {
     for (const f of aiResult.excludedFloors) {
       if (Number.isInteger(f) && f >= 1 && f <= 4) {
         if (!(stepFree && f === 1)) excludedFloors.add(f);
@@ -313,8 +331,8 @@ export async function parsePreferencesHybrid(
     }
   }
 
-  let requiredFloor = stepFree ? 1 : base.mandatory.requiredFloor;
-  if (!stepFree && !requiredFloor && typeof aiResult.mandatoryFloor === 'number' && aiResult.mandatoryFloor >= 1 && aiResult.mandatoryFloor <= 4) {
+  let requiredFloor = base.mandatory.requiredFloor ?? (stepFree ? 1 : undefined);
+  if (!explicitFloor && !stepFree && !requiredFloor && typeof aiResult.mandatoryFloor === 'number' && aiResult.mandatoryFloor >= 1 && aiResult.mandatoryFloor <= 4) {
     requiredFloor = aiResult.mandatoryFloor;
   }
 

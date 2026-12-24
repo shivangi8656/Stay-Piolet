@@ -28,6 +28,33 @@ function pickStr(obj: Record<string, unknown>, keys: string[]): string | undefin
   return undefined;
 }
 
+const BOOKING_TYPE_FIELDS = [
+  'room_type', 'roomType', 'requested_room_type', 'booked_room_type', 'room_size', 'size', 'category', 'type',
+];
+
+function readBookingRoomType(row: Record<string, unknown>): RoomType | undefined {
+  for (const field of BOOKING_TYPE_FIELDS) {
+    const value = row[field];
+    const roomType = tryNormalizeRoomType(value && typeof value === 'object'
+      ? pickStr(value as Record<string, unknown>, ['name', 'type', 'code'])
+      : value);
+    if (roomType) return roomType;
+  }
+  return undefined;
+}
+
+function bookingReportRows(raw: unknown, depth = 0): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (!raw || typeof raw !== 'object' || depth >= 3) return [];
+  const report = raw as Record<string, unknown>;
+  for (const key of ['bookings', 'data', 'report', 'booking_report', 'items', 'rows', 'results']) {
+    if (Array.isArray(report[key])) return report[key];
+    const nested = bookingReportRows(report[key], depth + 1);
+    if (nested.length > 0) return nested;
+  }
+  return [];
+}
+
 function pickBool(obj: Record<string, unknown>, keys: string[]): boolean | undefined {
   for (const k of keys) {
     const v = obj[k];
@@ -489,7 +516,7 @@ export class HotelStateManager {
     booking.stepFree = booking.stepFree || booking.preferences.mandatory.stepFree;
     if (booking.stepFree) {
       booking.preferences.mandatory.stepFree = true;
-      booking.preferences.mandatory.requiredFloor = 1;
+      booking.preferences.mandatory.requiredFloor ??= 1;
     }
     booking.effectiveMinRoomType = maxRoomType(
       booking.requestedRoomType,
@@ -506,21 +533,16 @@ export class HotelStateManager {
     const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
     const time = extractHotelTime(raw);
     this.advanceHotelTime(time);
-    const list = Array.isArray(raw)
-      ? raw
-      : Array.isArray(obj.bookings)
-        ? obj.bookings
-        : Array.isArray(obj.data)
-          ? obj.data
-          : Array.isArray(obj.items)
-            ? obj.items
-            : [];
+    const list = bookingReportRows(raw);
 
     const reportUpdated: BookingInfo[] = [];
 
     for (const item of list) {
       if (!item || typeof item !== 'object') continue;
-      const b = item as Record<string, unknown>;
+      const row = item as Record<string, unknown>;
+      const b = row.booking && typeof row.booking === 'object'
+        ? { ...row, ...row.booking as Record<string, unknown> }
+        : row;
       const bookingId = pickStr(b, ['booking_id', 'bookingId', 'id', 'code']);
       if (!bookingId) continue;
 
@@ -528,8 +550,7 @@ export class HotelStateManager {
       const hasNewerEvent = this.bookingEventVersions.has(bookingId);
 
       const reportGuestName = pickStr(b, ['guest_name', 'guestName', 'full_name', 'guest', 'name']);
-      const roomTypeRaw = pickStr(b, ['room_type', 'roomType', 'requested_room_type', 'type', 'category', 'size', 'room_size']);
-      const parsedRoomType = tryNormalizeRoomType(roomTypeRaw);
+      const parsedRoomType = readBookingRoomType(b);
       const reportStepFree = pickBool(b, ['step_free', 'stepFree', 'accessible', 'needs_step_free']);
       const reportComment = pickStr(b, ['comment', 'comments', 'note', 'notes', 'special_request', 'special_requests', 'requests']);
       const arrivalTime = pickStr(b, ['arrival_time', 'arrivalTime', 'check_in_time', 'checkin_time', 'eta']) ?? existing?.arrivalTime;
@@ -558,7 +579,8 @@ export class HotelStateManager {
           existing.roomTypeKnown = true;
           backfilled = true;
         }
-        if (reportStepFree && !existing.stepFree) {
+        if (reportStepFree && !existing.stepFree &&
+          pickBool(existing.raw ?? {}, ['step_free', 'stepFree', 'accessible', 'needs_step_free']) === undefined) {
           existing.stepFree = true;
           backfilled = true;
         }
@@ -583,7 +605,7 @@ export class HotelStateManager {
       const comment = reportComment ?? existing?.comment ?? '';
 
       const prefs =
-        existing && existing.comment === comment && existing.stepFree === stepFree && existing.roomTypeKnown === roomTypeKnown
+        existing && existing.comment === comment && existing.stepFree === stepFree && existing.roomTypeKnown === roomTypeKnown && existing.requestedRoomType === requestedRoomType
           ? existing.preferences
           : parsePreferencesDeterministic(comment, stepFree, roomTypeKnown ? requestedRoomType : undefined);
 
@@ -692,8 +714,7 @@ export class HotelStateManager {
 
         const eventGuestName = pickStr(payload, ['guest_name', 'guestName', 'full_name', 'guest', 'name']);
         const guestName = eventGuestName ?? existing?.guestName ?? `Guest ${bookingId}`;
-        const roomTypeRaw = pickStr(payload, ['room_type', 'roomType', 'requested_room_type', 'type', 'category', 'size', 'room_size']);
-        const parsedRoomType = tryNormalizeRoomType(roomTypeRaw);
+        const parsedRoomType = readBookingRoomType(payload);
         const roomTypeKnown = Boolean(parsedRoomType ?? existing?.roomTypeKnown);
         const requestedRoomType: RoomType = parsedRoomType ?? existing?.requestedRoomType ?? 'single';
         const stepFree = pickBool(payload, ['step_free', 'stepFree', 'accessible', 'needs_step_free']) ?? existing?.stepFree ?? false;
@@ -799,14 +820,13 @@ export class HotelStateManager {
         }
         const eventGuestName = pickStr(payload, ['guest_name', 'guestName', 'full_name', 'guest', 'name']);
         const guestName = eventGuestName ?? existing?.guestName ?? `Guest ${bookingId}`;
-        const roomTypeRaw = pickStr(payload, ['room_type', 'roomType', 'requested_room_type', 'type', 'category', 'size', 'room_size']);
-        const parsedRoomType = tryNormalizeRoomType(roomTypeRaw);
+        const parsedRoomType = readBookingRoomType(payload);
         const roomTypeKnown = Boolean(parsedRoomType ?? existing?.roomTypeKnown);
         const requestedRoomType: RoomType = parsedRoomType ?? existing?.requestedRoomType ?? 'single';
         const stepFree = pickBool(payload, ['step_free', 'stepFree', 'accessible', 'needs_step_free']) ?? existing?.stepFree ?? false;
         const comment = pickStr(payload, ['comment', 'comments', 'note', 'notes', 'special_request', 'special_requests', 'requests']) ?? existing?.comment ?? '';
         const prefs =
-          existing && existing.comment === comment && existing.stepFree === stepFree && existing.roomTypeKnown === roomTypeKnown
+          existing && existing.comment === comment && existing.stepFree === stepFree && existing.roomTypeKnown === roomTypeKnown && existing.requestedRoomType === requestedRoomType
             ? existing.preferences
             : parsePreferencesDeterministic(comment, stepFree, roomTypeKnown ? requestedRoomType : undefined);
         const effectiveMinRoomType = maxRoomType(requestedRoomType, prefs.mandatory.minRoomType);

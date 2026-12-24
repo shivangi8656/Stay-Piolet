@@ -294,8 +294,10 @@ export class HotelApiClient {
     return this.request('GET', '/rooms');
   }
 
-  async getBookings(): Promise<unknown> {
-    return this.request('GET', '/bookings');
+  async getBookings(bounded = false): Promise<unknown> {
+    return this.request('GET', '/bookings', undefined, bounded
+      ? { maxAttempts: 1, timeoutMs: Math.min(this.timeoutMs, 2_500) }
+      : undefined);
   }
 
   async getEvents(after: string | number = 0): Promise<unknown> {
@@ -358,7 +360,7 @@ export class HotelApiClient {
     method: 'GET' | 'POST',
     endpoint: string,
     body?: Record<string, unknown>,
-    opts?: { retryOnTimeout?: boolean },
+    opts?: { retryOnTimeout?: boolean; maxAttempts?: number; timeoutMs?: number },
   ): Promise<unknown> {
     if (!this.isConfigured) {
       const msg = 'HOTEL_API_KEY is not configured on the server.';
@@ -371,7 +373,8 @@ export class HotelApiClient {
 
     const writeSession = method === 'POST' ? this.writeGuard?.() : undefined;
     const url = `${this.baseUrl}${endpoint}`;
-    const maxAttempts = method === 'GET' ? this.maxRetries + 1 : 2;
+    const maxAttempts = opts?.maxAttempts ?? (method === 'GET' ? this.maxRetries + 1 : 2);
+    const timeoutMs = opts?.timeoutMs ?? this.timeoutMs;
     const retryOnTimeout = opts?.retryOnTimeout ?? method === 'GET';
 
     let lastErr: unknown;
@@ -385,7 +388,7 @@ export class HotelApiClient {
           this.totalRequests += 1;
           const started = Date.now();
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
 
           try {
             const headers: Record<string, string> = {
@@ -455,10 +458,10 @@ export class HotelApiClient {
             const clean = sanitizeErrorMessage(err, [this.apiKey]);
             this.recordDiagnostic(`${method} ${endpoint}`, {
               ok: false,
-              message: isAbort ? `Timed out after ${this.timeoutMs}ms` : clean,
+              message: isAbort ? `Timed out after ${timeoutMs}ms` : clean,
             });
             throw new HotelApiError(
-              isAbort ? `API ${method} ${endpoint} timed out after ${this.timeoutMs}ms` : `API ${method} ${endpoint} network error: ${clean}`,
+              isAbort ? `API ${method} ${endpoint} timed out after ${timeoutMs}ms` : `API ${method} ${endpoint} network error: ${clean}`,
               {
                 isTimeout: isAbort,
                 isUncertain: method === 'POST',
