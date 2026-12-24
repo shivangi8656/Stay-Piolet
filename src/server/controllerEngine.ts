@@ -63,7 +63,6 @@ export class StayPilotController {
   private activeDayId?: string;
   private lastEventPollAt?: string;
   private lastReportSyncAt?: string;
-  private lastBookingsSyncWallMs = 0;
   private lastRoomsSyncWallMs = 0;
   private lastRoomsSyncHotelTime = '--:--';
   private lastRecommendedAllocations: RoomAllocationDecision[] = [];
@@ -74,6 +73,8 @@ export class StayPilotController {
   private roomMutationChain: Promise<void> = Promise.resolve();
   private lastFreshRoomsCheckWallMs = 0;
   private lastBookingsRefreshAttemptWallMs = 0;
+  private bookingsRefreshInFlight: Promise<void> | null = null;
+  private readonly uncertainAssignments = new Map<string, { room: string; lastAttemptAt: number; attempts: number }>();
   private roomsRefreshInFlight: Promise<void> | null = null;
   private readonly lastWaitingBlockerLogged = new Map<string, string>();
   // Messages whose POST /reply returned an ambiguous outcome (timeout/502/504/exhausted 503) and must NOT be blindly retried
@@ -336,7 +337,6 @@ export class StayPilotController {
     this.dayHydrated = false;
     this.eventSync.reset();
     this.state.reset();
-    this.lastBookingsSyncWallMs = 0;
     this.lastBookingsRefreshAttemptWallMs = 0;
     this.lastRoomsSyncWallMs = 0;
     this.lastRoomsSyncHotelTime = '--:--';
@@ -347,6 +347,7 @@ export class StayPilotController {
     this.uncertainReplyMessageIds.clear();
     this.replyRetryCounts.clear();
     this.lastWaitingBlockerLogged.clear();
+    this.uncertainAssignments.clear();
     this.lastFreshRoomsCheckWallMs = 0;
     this.logger.log({
       hotelTime: this.state.hotelTime,
@@ -573,14 +574,45 @@ export class StayPilotController {
     }
 
     const unresolvedWaiting = this.state.getWaitingQueue().some((booking) => !booking.roomTypeKnown);
-    // Unknown arrivals need a faster booking refresh within their short practice window.
-    if (forceAll || nowWall - this.lastBookingsSyncWallMs >= (unresolvedWaiting ? 3_000 : 20_000)) {
-      const bookingsRaw = await this.api.getBookings();
-      this.state.applyBookingsReport(bookingsRaw);
-      this.lastBookingsSyncWallMs = nowWall;
-      this.lastReportSyncAt = new Date().toISOString();
-      this.api.recordReconciliation();
+    const refreshInterval = unresolvedWaiting ? 2_000 : 20_000;
+    if (forceAll || nowWall - this.lastBookingsRefreshAttemptWallMs >= refreshInterval) {
+      await this.refreshBookings();
     }
+  }
+
+  private refreshBookings(): Promise<void> {
+    if (this.bookingsRefreshInFlight) return this.bookingsRefreshInFlight;
+    const revision = this.sessionRevision;
+    const unresolved = this.state.getWaitingQueue().filter((booking) => !booking.roomTypeKnown).map((booking) => booking.bookingId);
+    this.lastBookingsRefreshAttemptWallMs = Date.now();
+    this.bookingsRefreshInFlight = (async () => {
+      try {
+        const raw = await this.api.getBookings(true);
+        if (revision !== this.sessionRevision) return;
+        this.state.applyBookingsReport(raw);
+        this.lastReportSyncAt = new Date().toISOString();
+        this.api.recordReconciliation();
+        const stillUnknown = unresolved.filter((id) => !this.state.bookings.get(id)?.roomTypeKnown);
+        if (unresolved.length > 0) {
+          this.logger.log({
+            hotelTime: this.state.hotelTime, category: 'reconcile', action: 'Arrival metadata refresh',
+            source: 'system', status: stillUnknown.length ? 'warning' : 'success',
+            reason: `Resolved ${unresolved.length - stillUnknown.length}/${unresolved.length} waiting booking types.`,
+            payloadSummary: stillUnknown.length ? `Still unknown: ${stillUnknown.join(', ')}` : undefined,
+            endpoint: 'GET /bookings',
+          });
+        }
+      } catch (error) {
+        if (error instanceof HotelApiError &&
+          ['day_finished', 'no_active_day', 'auth_failed'].includes(error.connectionState)) throw error;
+        this.logger.log({
+          hotelTime: this.state.hotelTime, category: 'api_error', action: 'Booking report refresh delayed',
+          source: 'system', status: 'warning',
+          reason: sanitizeErrorMessage(error, [this.config.hotelApiKey]), endpoint: 'GET /bookings',
+        });
+      }
+    })().finally(() => { this.bookingsRefreshInFlight = null; });
+    return this.bookingsRefreshInFlight;
   }
 
   private async pollEventsAndEnrich(): Promise<void> {
@@ -620,20 +652,9 @@ export class StayPilotController {
       if (result.noticeToPlan) noticesToPlan.push(result.noticeToPlan);
     }
 
-    // If an arrived/changed booking lacks room_type or guest_name, fetch GET /bookings with bounded cooldown
-    // so stale hourly reports don't burn rate-limit budget or block other valid guests.
-    const nowWall = Date.now();
-    if (needsBookingsRefresh && nowWall - this.lastBookingsRefreshAttemptWallMs >= 8_000) {
-      this.lastBookingsRefreshAttemptWallMs = nowWall;
-      try {
-        const bookingsRaw = await this.api.getBookings();
-        this.state.applyBookingsReport(bookingsRaw);
-        this.lastBookingsSyncWallMs = Date.now();
-        this.lastReportSyncAt = new Date().toISOString();
-        this.api.recordReconciliation();
-      } catch {
-        // Retry next cooldown window; validateAssignAction will guard unknown room_type!
-      }
+    // Resolve sparse arrivals in one bounded request for the entire event batch.
+    if (needsBookingsRefresh && Date.now() - this.lastBookingsRefreshAttemptWallMs >= 2_000) {
+      await this.refreshBookings();
     }
 
     if (partialFailure instanceof HotelApiError && ['day_finished', 'no_active_day', 'auth_failed'].includes(partialFailure.connectionState)) {
@@ -1033,54 +1054,65 @@ export class StayPilotController {
   }
 
   private async processRoomAllocations(): Promise<void> {
+    const attempted = new Set<string>();
+    const dispatchedRooms = new Set<string>();
     const waiting = this.state.getWaitingQueue();
-    // Recompute effective requirements for every waiting guest before optimizing
-    for (const b of waiting) {
-      this.state.recomputeBookingRequirements(b);
-    }
-    const upcoming = this.state.getUpcomingArrivals();
-    const decisions = optimizeCollectiveAllocations({
-      waitingGuests: waiting,
-      upcomingArrivals: upcoming,
-      rooms: Array.from(this.state.rooms.values()),
-      allBookings: Array.from(this.state.bookings.values()),
-      hotelTime: this.state.hotelTime,
-    });
-    this.lastRecommendedAllocations = decisions;
+    for (const booking of waiting) this.state.recomputeBookingRequirements(booking);
 
-    for (const decision of decisions) {
+    for (let attempt = 0; attempt < waiting.length; attempt += 1) {
+      const decisions = optimizeCollectiveAllocations({
+        waitingGuests: this.state.getWaitingQueue().filter((booking) => !attempted.has(booking.bookingId)),
+        upcomingArrivals: this.state.getUpcomingArrivals(),
+        rooms: Array.from(this.state.rooms.values()).filter((room) => !dispatchedRooms.has(room.room)),
+        allBookings: Array.from(this.state.bookings.values()),
+        hotelTime: this.state.hotelTime,
+      });
+      if (attempt === 0) this.lastRecommendedAllocations = decisions;
+      const decision = decisions[0];
+      if (!decision) break;
+      attempted.add(decision.bookingId);
       const result = await this.performAssign(decision.bookingId, decision.room, decision.reason, 'rule', false);
+      if (result.ok || this.uncertainAssignments.has(decision.bookingId)) dispatchedRooms.add(decision.room);
       if (!result.ok) {
-        this.logger.log({ hotelTime: this.state.hotelTime, category: 'assign', action: `Assignment not completed: ${decision.bookingId} -> ${decision.room}`, source: 'rule', status: 'warning', reason: result.message });
-      }
-    }
-
-    // Log structured blocker diagnostics for any arrived guest still waiting unassigned
-    const assignedIds = new Set(waiting.filter((b) => this.state.bookings.get(b.bookingId)?.assignedRoom).map((b) => b.bookingId));
-    const allRooms = Array.from(this.state.rooms.values());
-    for (const b of waiting) {
-      if (b.assignedRoom || assignedIds.has(b.bookingId)) {
-        this.lastWaitingBlockerLogged.delete(b.bookingId);
-        continue;
-      }
-      let blocker = 'no_clean_matching_room';
-      if (!b.roomTypeKnown) {
-        blocker = 'room_type_unknown_awaiting_bookings_report';
-      } else if (b.stepFree || b.preferences.mandatory.stepFree) {
-        const f1Clean = allRooms.some((r) => r.floor === 1 && !r.occupied && !r.dirty && !r.cleaning && !r.repairing && !r.blocked);
-        if (!f1Clean) blocker = 'step_free_floor1_no_clean_room';
-      }
-      if (this.lastWaitingBlockerLogged.get(b.bookingId) !== blocker) {
-        this.lastWaitingBlockerLogged.set(b.bookingId, blocker);
         this.logger.log({
-          hotelTime: this.state.hotelTime,
-          category: 'validation',
-          action: `Waiting guest unassigned: ${b.guestName} (${b.bookingId})`,
-          source: 'system',
-          status: 'warning',
-          reason: `Blocker=${blocker} · minType=${b.effectiveMinRoomType ?? b.requestedRoomType} · stepFree=${b.stepFree}`,
+          hotelTime: this.state.hotelTime, category: 'assign',
+          action: `Assignment not completed: ${decision.bookingId} -> ${decision.room}`,
+          source: 'rule', status: 'warning', reason: result.message,
         });
       }
+    }
+
+    const rooms = Array.from(this.state.rooms.values());
+    const bookings = Array.from(this.state.bookings.values());
+    for (const booking of bookings) {
+      if (booking.status !== 'arrived' || booking.assignedRoom) {
+        this.lastWaitingBlockerLogged.delete(booking.bookingId);
+        continue;
+      }
+      const expired = (diffHotelMinutes(this.state.hotelTime, booking.waitDeadline) ?? 1) < 0;
+      const candidates = booking.roomTypeKnown && !expired
+        ? rooms.map((room) => {
+            const result = validateAssignAction({ booking, room, rooms, bookings });
+            return `${room.room}: ${result.valid ? 'eligible' : result.reason}`;
+          }).join(' | ')
+        : '';
+      const blocker = expired ? 'Assignment deadline elapsed; no assignment observed'
+        : !booking.roomTypeKnown ? 'Waiting for authoritative booking room type'
+          : candidates;
+      if (this.lastWaitingBlockerLogged.get(booking.bookingId) === blocker) continue;
+      this.lastWaitingBlockerLogged.set(booking.bookingId, blocker);
+      this.logger.log({
+        hotelTime: this.state.hotelTime, category: 'validation',
+        action: `Unassigned booking ${booking.bookingId}`, source: 'system', status: 'warning',
+        reason: blocker,
+        payloadSummary: JSON.stringify({
+          arrivedAt: booking.arrivedAt, deadline: booking.waitDeadline,
+          roomType: booking.roomTypeKnown ? booking.effectiveMinRoomType : 'unknown',
+          stepFree: booking.stepFree, requiredFloor: booking.preferences.mandatory.requiredFloor,
+          excludedFloors: booking.preferences.mandatory.excludedFloors,
+          attemptedThisCycle: attempted.has(booking.bookingId),
+        }),
+      });
     }
   }
 
@@ -1182,6 +1214,24 @@ export class StayPilotController {
         return { ok: false, message: 'The hotel day changed before dispatch.' };
       }
 
+      const uncertain = this.uncertainAssignments.get(bookingId);
+      if (uncertain) {
+        const previousRoom = this.state.rooms.get(uncertain.room);
+        if (!previousRoom?.lastSyncedAt ||
+          Date.parse(previousRoom.lastSyncedAt) <= uncertain.lastAttemptAt) {
+          return { ok: false, message: 'Assignment retry requires fresh room reconciliation and has a three-attempt limit.' };
+        }
+        const occupant = Array.from(this.state.rooms.values()).find((room) =>
+          room.hasLiveData && (room.occupiedBy === bookingId || room.currentBookingId === bookingId),
+        );
+        if (occupant) {
+          this.state.recordAssignSuccess(bookingId, occupant.room, false, false);
+          this.uncertainAssignments.delete(bookingId);
+          return { ok: true, message: 'Existing assignment confirmed from live rooms.' };
+        }
+        if (uncertain.attempts >= 3) return { ok: false, message: 'Assignment retry limit reached.' };
+      }
+
       const booking = this.state.bookings.get(bookingId);
       if (!allowRelocation && booking?.status === 'arrived' && (diffHotelMinutes(this.state.hotelTime, booking.waitDeadline) ?? 1) < 0) {
         return { ok: false, message: 'Guest waiting deadline has elapsed; assignment is no longer eligible.' };
@@ -1219,6 +1269,7 @@ export class StayPilotController {
         const isUpgrade = Boolean(booking && room && booking.requestedRoomType !== room.roomType);
         const isStepFreeF1 = Boolean(booking && room && (booking.stepFree || booking.preferences.mandatory.stepFree) && room.floor === 1);
         this.state.recordAssignSuccess(bookingId, roomCode, isUpgrade, isStepFreeF1);
+        this.uncertainAssignments.delete(bookingId);
         this.logger.log({
           hotelTime: this.state.hotelTime,
           category: 'assign',
@@ -1234,11 +1285,19 @@ export class StayPilotController {
         return { ok: true, message: `Assigned ${bookingId} to room ${roomCode}.`, data };
       } catch (err) {
         if (revision !== this.sessionRevision) return { ok: false, message: 'The hotel day changed during dispatch.' };
-        return this.handlePostFailure('assign', `Assign ${bookingId} -> ${roomCode}`, err, async () => {
+        if (err instanceof HotelApiError && (err.isTimeout || err.isUncertain)) {
+          this.uncertainAssignments.set(bookingId, {
+            room: roomCode, lastAttemptAt: Date.now(), attempts: (uncertain?.attempts ?? 0) + 1,
+          });
+          this.lastFreshRoomsCheckWallMs = 0;
+        }
+        const result = await this.handlePostFailure('assign', `Assign ${bookingId} -> ${roomCode}`, err, async () => {
           await this.reconcileState(true);
           const refreshed = this.state.bookings.get(bookingId);
           return refreshed?.assignedRoom === roomCode;
         });
+        if (result.ok) this.uncertainAssignments.delete(bookingId);
+        return result;
       } finally {
         if (revision === this.sessionRevision) this.state.pendingAssignBookingIds.delete(bookingId);
         if (revision === this.sessionRevision) this.state.pendingAssignRooms.delete(roomCode);

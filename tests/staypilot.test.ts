@@ -1533,3 +1533,154 @@ async function waitForHotelState(predicate: () => boolean): Promise<void> {
   }
   assert.fail('Hotel controller did not reach the expected state.');
 }
+
+
+test('explicit floor bounds are mandatory, including a conflict with step-free access', () => {
+  const fixtures = [
+    ['Street noise keeps me awake, so please put us on floor 3 or higher.', ['305', '405']],
+    ['Third floor or above please.', ['305', '405']],
+    ['At least the third floor, please.', ['305', '405']],
+    ['Not below floor 3.', ['305', '405']],
+    ['Second floor or lower.', ['105', '205']],
+    ['Ground floor only.', ['105']],
+    ['Step-free access needed, at least the third floor.', []],
+  ] as const;
+  for (const [comment, eligible] of fixtures) {
+    const state = makeLiveReadyState();
+    state.applyEvent({
+      type: 'guest.arrived', hotel_time: '10:00',
+      data: { booking_id: 'requirement', room_type: 'family', comment },
+    });
+    const booking = state.bookings.get('requirement')!;
+    state.recomputeBookingRequirements(booking);
+    const rooms = Array.from(state.rooms.values());
+    assert.deepEqual(rooms.filter((room) => validateAssignAction({ booking, room, rooms, bookings: [booking] }).valid)
+      .map((room) => room.room), eligible, comment);
+  }
+});
+
+test('a booking update can leave a guest with a genuine shortage instead of violating a floor bound', () => {
+  const state = makeLiveReadyState();
+  const bookingId = 'updated-family';
+  state.applyEvent({
+    event_id: 1, type: 'booking.created', hotel_time: '10:00',
+    data: { booking_id: bookingId, room_type: 'family', comment: 'Quiet, please.' },
+  });
+  state.applyEvent({
+    event_id: 2, type: 'booking.changed', hotel_time: '10:05',
+    data: { booking_id: bookingId, changes: { comment: { new: 'At least the third floor.' } } },
+  });
+  state.applyEvent({ event_id: 3, type: 'guest.arrived', hotel_time: '10:10', data: { booking_id: bookingId } });
+  state.applyBookingsReport({ hotel_time: '10:00', bookings: [{ booking_id: bookingId, comment: 'Quiet, please.' }] });
+  const booking = state.bookings.get(bookingId)!;
+  const available = () => optimizeCollectiveAllocations({
+    waitingGuests: state.getWaitingQueue(), allBookings: [booking], upcomingArrivals: [],
+    rooms: Array.from(state.rooms.values()), hotelTime: state.hotelTime,
+  });
+  assert.deepEqual(booking.preferences.mandatory.excludedFloors, [1, 2]);
+  assert.equal(state.hotelTime, '10:10');
+  state.applyRoomsResponse({ hotel_time: '10:39', rooms: [
+    { room: '305', clean: false, cleaner_inside: true, occupied_by: null },
+    { room: '405', clean: true, cleaner_inside: false, occupied_by: 'other-booking' },
+  ] });
+  assert.equal(available().length, 0);
+  state.applyEvent({ event_id: 4, type: 'cleaning.finished', hotel_time: '10:39', data: { room: '305' } });
+  assert.equal(available()[0]?.room, '305');
+});
+
+test('sparse arrivals resolve from delayed wrapped reports and receive rooms in six real controller assignments', { timeout: 25_000 }, async () => {
+  let time = '09:00';
+  let reportAvailable = false;
+  let failFirstAssign = true;
+  let arrivalDuringRefresh = false;
+  const requests: string[] = [];
+  const roomOccupants = new Map<string, string>();
+  const assignments = new Map<string, string>();
+  type RawHotelEvent = import('../src/shared/types.ts').RawHotelEvent;
+  const events: RawHotelEvent[] = [];
+  const rows = [
+    { booking_id: 'arrival-a', booked_room_type: 'single' },
+    { booking_id: 'arrival-b', booked_room_type: 'double', step_free: true },
+    { booking_id: 'arrival-c', booked_room_type: 'family', comment: 'Floor 3 or higher.' },
+    { booking_id: 'arrival-d', booked_room_type: 'single' },
+    { booking_id: 'arrival-e', booked_room_type: 'double' },
+    { booking_id: 'arrival-f', booked_room_type: 'family', comment: 'Second floor or lower.' },
+  ];
+  const controller = new StayPilotController({
+    persistLogs: false, rulesOnly: true, gemini: new GeminiService(''),
+    api: new HotelApiClient({
+      baseUrl: 'https://example.test/api/hotel/v1', apiKey: 'test-key', rps: 4, maxRetries: 0,
+      fetchFn: async (url, init) => {
+        const target = new URL(url);
+        const path = target.pathname.split('/').at(-1);
+        const method = init?.method ?? 'GET';
+        requests.push(`${method} ${path}`);
+        if (path === 'status') return makeJsonResponse({ hotel_time: time, running: true });
+        if (path === 'rooms') {
+          if (arrivalDuringRefresh) {
+            arrivalDuringRefresh = false;
+            arrive('arrival-c');
+          }
+          return makeJsonResponse({
+            hotel_time: time, rooms: allRoomCodes().map((room) => ({
+              room, occupied_by: roomOccupants.get(room) ?? null, clean: true, cleaner_inside: false,
+            })),
+          });
+        }
+        if (path === 'bookings') return makeJsonResponse({
+          hotel_time: time,
+          data: { report: { bookings: reportAvailable ? rows.map((booking) => ({ booking, status: 'confirmed' })) : [] } },
+        });
+        if (path === 'events') {
+          const after = Number(target.searchParams.get('after'));
+          return makeJsonResponse({ events: events.slice(after), next: events.length, has_more: false });
+        }
+        if (path === 'reply') return makeJsonResponse({ ok: true });
+        if (path === 'assign') {
+          const { booking_id, room } = JSON.parse(String(init?.body));
+          if (failFirstAssign) {
+            failFirstAssign = false;
+            return makeJsonResponse({ error: 'Temporary failure before assignment' }, 503);
+          }
+          assert.equal(assignments.has(booking_id), false);
+          assert.equal(roomOccupants.has(room), false);
+          roomOccupants.set(room, booking_id);
+          assignments.set(booking_id, room);
+          return makeJsonResponse({ ok: true });
+        }
+        assert.fail(`Unexpected mock request: ${method} ${path}`);
+      },
+    }),
+  });
+  const arrive = (id: string) => events.push({
+    event_id: events.length + 1, type: 'guest.arrived', hotel_time: time, data: { booking_id: id },
+  });
+  arrive('arrival-a');
+  arrive('arrival-b');
+  await controller.executeCycle();
+  assert.equal(assignments.size, 0, 'Never default an unresolved room type');
+  await new Promise((resolve) => setTimeout(resolve, 2_050));
+  reportAvailable = true;
+  time = '09:08';
+  events.push({
+    event_id: events.length + 1, type: 'message.received', hotel_time: time,
+    data: { message_id: 'safety-first', text: 'I smell smoke and think there is a fire.' },
+  });
+  await controller.executeCycle();
+  const firstAssign = requests.indexOf('POST assign');
+  assert.ok(requests.indexOf('POST reply') >= 0 && requests.indexOf('POST reply') < firstAssign);
+  assert.ok(requests.slice(firstAssign + 1).includes('GET rooms'), 'Reconcile an uncertain assignment before retrying');
+
+  for (const [at, id] of [
+    ['09:12', 'arrival-c'], ['09:30', 'arrival-d'], ['09:48', 'arrival-e'], ['10:00', 'arrival-f'],
+  ]) {
+    time = at;
+    if (id === 'arrival-c') arrivalDuringRefresh = true;
+    else arrive(id);
+    await controller.executeCycle();
+  }
+  assert.equal(assignments.size, 6);
+  assert.match(assignments.get('arrival-b') ?? '', /^1/);
+  assert.match(assignments.get('arrival-c') ?? '', /^[34]05$/);
+  assert.match(assignments.get('arrival-f') ?? '', /^[12]05$/);
+});
