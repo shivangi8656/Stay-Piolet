@@ -22,6 +22,7 @@ const controller = new StayPilotController({ config, runLabel: 'staypilot-web' }
 const access = getDashboardAccess(config.port, controller.api.isConfigured);
 const app = express();
 app.disable('x-powered-by');
+if (access.trustedProxies.length > 0) app.set('trust proxy', access.trustedProxies);
 app.get('/healthz', (_req, res) => { res.json({ ok: true }); });
 app.use(access.middleware);
 app.use(express.json({ limit: '64kb' }));

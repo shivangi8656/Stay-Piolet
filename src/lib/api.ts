@@ -10,6 +10,8 @@ export interface ApiActionResponse {
 async function callJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
+    mode: 'same-origin',
+    credentials: 'same-origin',
     headers: {
       'Content-Type': 'application/json',
       ...(init?.headers ?? {}),

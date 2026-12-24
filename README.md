@@ -174,3 +174,12 @@ approval of the listed paid plan before provisioning. Use the server-side
 the local environment until a cross-host writer lock is available. Public mode
 requires the built application and currently refuses live hotel credentials.
 The Render blueprint leaves live keys unset.
+
+
+For a public dashboard with a custom domain, set server-side `APP_URL` to its
+exact HTTPS origin, with no path. Render's service URL is the fallback when
+`APP_URL` is unset. Preserve the external Host at the edge. If a reverse proxy
+rewrites Host, set `STAYPILOT_TRUST_PROXY` to its IP address or CIDR range and
+have that proxy overwrite both `X-Forwarded-Host` and `X-Forwarded-Proto`.
+Requests from other peers use the direct Host. Dashboard actions stay on the
+origin from which the page was loaded.

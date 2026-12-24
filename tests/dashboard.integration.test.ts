@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
@@ -60,6 +60,7 @@ test('built dashboard authenticates operators, streams state and syncs with a mo
     NODE_ENV: 'production',
     PORT: String(port),
     STAYPILOT_PUBLIC: 'false',
+    STAYPILOT_TRUST_PROXY: '',
     STAYPILOT_OPERATOR_PASSWORD: password,
     HOTEL_API_BASE_URL: `http://127.0.0.1:${hotelPort}/api/hotel/v1`,
     HOTEL_API_KEY: 'test-only-mock-hotel-key',
@@ -70,7 +71,7 @@ test('built dashboard authenticates operators, streams state and syncs with a mo
   await waitForDashboard(url);
 
   const authorization = `Basic ${Buffer.from(`operator:${password}`).toString('base64')}`;
-  const headers = { authorization };
+  const headers = { authorization, origin: url, 'sec-fetch-site': 'same-origin' };
   const denied = await fetch(`${url}/api/control/start`, { method: 'POST' });
   assert.equal(denied.status, 401);
   assert.match(denied.headers.get('www-authenticate') ?? '', /^Basic /);
@@ -78,6 +79,19 @@ test('built dashboard authenticates operators, streams state and syncs with a mo
     method: 'POST', headers: { ...headers, origin: 'https://other.example' },
   });
   assert.equal(crossOrigin.status, 403);
+
+  const rejectedHeaders: Array<Record<string, string>> = [
+    { origin: 'null' },
+    { origin: url, 'sec-fetch-site': 'cross-site' },
+    { origin: `http://localhost:${port}`, 'x-forwarded-host': `localhost:${port}`, 'x-forwarded-proto': 'http' },
+    {},
+  ];
+  for (const untrusted of rejectedHeaders) {
+    const response = await fetch(`${url}/api/control/start`, {
+      method: 'POST', headers: { authorization, ...untrusted },
+    });
+    assert.equal(response.status, 403);
+  }
 
   const page = await fetch(url, { headers });
   assert.equal(page.status, 200);
@@ -91,6 +105,17 @@ test('built dashboard authenticates operators, streams state and syncs with a mo
   assert.deepEqual([...requests].sort(), ['bookings', 'events', 'rooms', 'status']
     .map((path) => `GET /api/hotel/v1/${path}`));
   assert.equal(mock.postCalls.length, 0);
+
+  const alias = `http://localhost:${port}`;
+  const started = await fetch(`${alias}/api/control/start`, {
+    method: 'POST', headers: { authorization, origin: alias, 'sec-fetch-site': 'same-origin' },
+  });
+  assert.equal(started.status, 200);
+  assert.equal((await started.json()).snapshot.engineMode, 'running');
+  const manuallyStopped = await fetch(`${url}/api/control/stop`, { method: 'POST', headers });
+  assert.equal(manuallyStopped.status, 200);
+  assert.equal((await manuallyStopped.json()).snapshot.engineMode, 'paused');
+
 
   const stream = await fetch(`${url}/api/stream`, { headers, signal: AbortSignal.timeout(3000) });
   assert.match(stream.headers.get('content-type') ?? '', /^text\/event-stream/);
@@ -160,4 +185,115 @@ test('built dashboard authenticates operators, streams state and syncs with a mo
   assert.equal(mock.rooms.get(accessibleRoom)?.floor, 1);
   assert.ok(['double', 'family'].includes(mock.rooms.get(pairRoom)?.roomType ?? ''));
   assert.deepEqual(mock.violations, []);
+});
+
+
+test('public dashboard accepts the configured HTTPS origin through a trusted Host-rewriting proxy', { timeout: 15_000 }, async (t) => {
+  const port = await freePort();
+  const backend = `http://127.0.0.1:${port}`;
+  const origin = 'https://operator.example.test';
+  const password = 'test-only-operator-password';
+  const authorization = `Basic ${Buffer.from(`operator:${password}`).toString('base64')}`;
+  const child = spawn(process.execPath, ['server.ts'], {
+    env: {
+      ...process.env,
+      NODE_ENV: 'production',
+      PORT: String(port),
+      STAYPILOT_PUBLIC: 'true',
+      STAYPILOT_TRUST_PROXY: '127.0.0.1',
+      STAYPILOT_OPERATOR_PASSWORD: password,
+      APP_URL: origin,
+      RENDER_EXTERNAL_URL: 'https://platform.example.test',
+      HOTEL_API_KEY: '',
+      GEMINI_API_KEY: '',
+    },
+    stdio: 'ignore',
+  });
+  t.after(() => { child.kill(); });
+  await waitForDashboard(backend);
+
+  const proxy = createServer((incoming, response) => {
+    const upstream = request(backend + incoming.url, {
+      method: incoming.method,
+      headers: {
+        ...incoming.headers,
+        host: `127.0.0.1:${port}`,
+        'x-forwarded-host': 'operator.example.test:443',
+        'x-forwarded-proto': 'https',
+      },
+    }, (result) => {
+      response.writeHead(result.statusCode ?? 502, result.headers);
+      result.pipe(response);
+    });
+    upstream.on('error', () => { response.writeHead(502).end(); });
+    incoming.pipe(upstream);
+  });
+  const proxyPort = await listen(proxy);
+  t.after(() => { proxy.closeAllConnections(); proxy.close(); });
+  const url = `http://127.0.0.1:${proxyPort}`;
+
+  const page = await fetch(url, { headers: { authorization } });
+  assert.equal(page.status, 200);
+  await page.text();
+
+  const unauthenticated = await fetch(`${url}/api/control/stop`, {
+    method: 'POST', headers: { origin },
+  });
+  assert.equal(unauthenticated.status, 401);
+  const response = await fetch(`${url}/api/control/stop`, {
+    method: 'POST', headers: { authorization, origin, 'sec-fetch-site': 'same-origin' },
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).snapshot.engineMode, 'paused');
+
+  for (const source of ['https://other.example.test', 'https://platform.example.test', 'http://operator.example.test']) {
+    const rejected = await fetch(`${url}/api/control/stop`, {
+      method: 'POST', headers: { authorization, origin: source },
+    });
+    assert.equal(rejected.status, 403);
+  }
+
+  const referrer = await fetch(`${url}/api/control/stop`, {
+    method: 'POST', headers: { authorization, referer: origin + '/overview' },
+  });
+  assert.equal(referrer.status, 200);
+  const ambiguousForwarding = await fetch(`${backend}/api/control/stop`, {
+    method: 'POST', headers: {
+      authorization, origin, 'x-forwarded-host': 'operator.example.test, other.example.test',
+      'x-forwarded-proto': 'https',
+    },
+  });
+  assert.equal(ambiguousForwarding.status, 403);
+});
+
+
+test('trusted loopback forwarding preserves the localhost origin and port', { timeout: 15_000 }, async (t) => {
+  const port = await freePort();
+  const backend = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, ['server.ts'], {
+    env: {
+      ...process.env,
+      NODE_ENV: 'production',
+      PORT: String(port),
+      STAYPILOT_PUBLIC: 'false',
+      STAYPILOT_TRUST_PROXY: '127.0.0.1',
+      STAYPILOT_OPERATOR_PASSWORD: '',
+      HOTEL_API_KEY: '',
+      GEMINI_API_KEY: '',
+    },
+    stdio: 'ignore',
+  });
+  t.after(() => { child.kill(); });
+  await waitForDashboard(backend);
+
+  const origin = `http://localhost:${port}`;
+  const headers = { origin, 'x-forwarded-host': `localhost:${port}`, 'x-forwarded-proto': 'http' };
+  const response = await fetch(`${backend}/api/control/stop`, { method: 'POST', headers });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).snapshot.engineMode, 'paused');
+
+  const wrongPort = await fetch(`${backend}/api/control/stop`, {
+    method: 'POST', headers: { ...headers, 'x-forwarded-host': 'localhost' },
+  });
+  assert.equal(wrongPort.status, 403);
 });

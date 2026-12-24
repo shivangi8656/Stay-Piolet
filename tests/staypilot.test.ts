@@ -588,6 +588,7 @@ test('TEST 13: Two rooms required ready before a deadline are cleaned in paralle
 
 test('TEST 14: Occupied notice-target room is relocated first, then cleaned safely', async () => {
   const actions: string[] = [];
+  let occupiedRoom = '304';
   const controller = new StayPilotController({
     persistLogs: false,
     rulesOnly: true,
@@ -600,6 +601,7 @@ test('TEST 14: Occupied notice-target room is relocated first, then cleaned safe
         if (init?.method === 'POST' && url.endsWith('/assign')) {
           const body = JSON.parse(String(init.body));
           actions.push(`assign:${body.booking_id}->${body.room}`);
+          occupiedRoom = body.room;
           return makeJsonResponse({ ok: true });
         }
         if (init?.method === 'POST' && url.endsWith('/clean')) {
@@ -612,7 +614,7 @@ test('TEST 14: Occupied notice-target room is relocated first, then cleaned safe
           return makeJsonResponse({
             rooms: allRoomCodes().map((r) => ({
               room: r,
-              occupied_by: r === '304' ? 'B-OCC' : null,
+              occupied_by: r === occupiedRoom ? 'B-OCC' : null,
               clean: r !== '304',
               cleaner_inside: false,
             })),
@@ -621,7 +623,7 @@ test('TEST 14: Occupied notice-target room is relocated first, then cleaned safe
         if (url.endsWith('/bookings')) {
           return makeJsonResponse({
             bookings: [
-              { booking_id: 'B-OCC', guest_name: 'Occupant', room_type: 'double', status: 'checked_in', room: '304' },
+              { booking_id: 'B-OCC', guest_name: 'Occupant', room_type: 'double', status: 'checked_in', room: occupiedRoom },
             ],
           });
         }
